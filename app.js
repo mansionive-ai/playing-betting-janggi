@@ -1,636 +1,650 @@
 // ===================== 플레잉배팅장기 - app.js =====================
-// 이제 이 클라이언트는 Firebase Realtime Database에 직접 쓰기를 하지 않습니다.
-// (database.rules.json 에서 rooms/$roomId 자체를 완전히 쓰기 금지 처리했습니다.)
-// 방 만들기/입장/배치/이동/베팅/폴드/콜 등 상태를 바꾸는 모든 동작은 Cloud
-// Functions(functions/index.js)를 호출해서만 이루어지고, 서버만 아직 공개되지
-// 않은 장기말의 실제 값을 알 수 있습니다. 클라이언트는 (1) 공개된 방 상태와
-// (2) 내 자신의 말 값만 담긴 개인 전용 경로, 이 두 가지만 실시간으로 구독합니다.
+// 화면을 그리고, 플레이어의 선택을 서버(functions/index.js)에 전달하는 파일입니다.
+// 판정은 모두 서버가 하고, 화면은 아래 두 가지만 실시간으로 받아 봅니다.
+//  1) rooms/$roomId              공개 상태 (숨겨진 숫자는 들어있지 않음)
+//  2) privateBoards/$roomId/$나  내 말의 실제 값 (나만 읽을 수 있음)
+
+// ==================== 설정 ====================
+// 배경음악/효과음: index.html과 같은 위치에 있는 mp3 파일 이름입니다.
+const BGM_FILE = "배경음악.mp3";
+const MOVE_SFX_FILE = "장기말효과음.mp3";
+// 제한시간: 바꾸려면 functions/index.js의 값도 똑같이 바꿔야 합니다.
+const TURN_LIMIT_MS = 3 * 60 * 1000;
+const PLACEMENT_LIMIT_MS = 5 * 60 * 1000;
+const FUNCTIONS_REGION = "asia-southeast1";
 
 const firebaseApp = firebase.initializeApp(firebaseConfig);
 const auth = firebase.auth();
 const db = firebase.database();
-
-// Cloud Functions를 배포한 리전 (Realtime Database와 가까운 리전으로 맞춰뒀습니다).
-const FUNCTIONS_REGION = "asia-southeast1";
 const fx = firebaseApp.functions(FUNCTIONS_REGION);
-const createRoomFn = fx.httpsCallable("createRoom");
-const joinRoomFn = fx.httpsCallable("joinRoom");
-const submitPlacementFn = fx.httpsCallable("submitPlacement");
-const movePieceFn = fx.httpsCallable("movePiece");
-const duelBetFn = fx.httpsCallable("duelBet");
-const duelRaiseFn = fx.httpsCallable("duelRaise");
-const duelFoldFn = fx.httpsCallable("duelFold");
-const duelCallFn = fx.httpsCallable("duelCall");
-const claimForfeitFn = fx.httpsCallable("claimForfeit");
-const rematchFn = fx.httpsCallable("rematch");
+const server = {};
+["createRoom", "joinRoom", "leaveRoom", "submitPlacement", "movePiece", "duelBet", "duelRaise", "duelFold", "duelCall", "claimForfeit", "rematch"]
+  .forEach((name) => { server[name] = fx.httpsCallable(name); });
 
-const TURN_LIMIT_MS = 3 * 60 * 1000; // 3분 (서버와 동일한 값 - 타이머 표시용)
-
-// ==================== 사운드 파일 설정 ====================
-// 아래 mp3 두 개를 GitHub 저장소의 루트(폴더 없이, index.html과 같은 위치)에
-// 그대로 올리면 자동으로 재생됩니다. 파일명을 다르게 쓰고 싶다면 이 두 값만 바꾸세요.
-const BGM_FILE = "배경음악.mp3";          // 배경음악 파일명
-const MOVE_SFX_FILE = "장기말효과음.mp3"; // 장기말 배치/이동 효과음 파일명
-
-let CLIENT_ID = null;   // = 내 Firebase Auth uid (로그인 완료 후 채워짐)
+let myUid = null;
 let roomId = null;
-let myRole = null;      // 'first'(선공) | 'second'(후공) - 이번 판의 역할
-let room = null;        // 최신 공개 room 스냅샷 (비밀 말 값은 들어있지 않음)
-let myPrivateBoard = null; // 내 소유 말의 "실제" 위치->값 매핑 (나만 읽을 수 있는 경로)
-let selectedCell = null;
-let selectedBoardCell = null;
-let lastMatchNumber = null;
-let localPlacement = {}; // {"r,c": piece} - 확정 전까지는 완전히 로컬 상태
+let room = null;           // 공개 방 상태
+let secret = null;         // 내 비밀 정보 { match, placement, pieces }
+let myRole = null;         // 'first'(선공) | 'second'(후공)
+let clockOffset = 0;       // 서버 시계 - 내 시계 (타이머를 서버 시각에 맞추기 위한 값)
+let subscriptions = [];
+
+let selectedPiece = null;  // 배치 단계에서 고른 말
+let selectedCell = null;   // 전투 단계에서 고른 내 말의 칸 { r, c }
+let localPlacement = {};   // {"r,c": piece} - 확정 전까지는 내 브라우저에만 있음
+let betDraft = null;       // 배팅 칸에 입력 중인 값
+
+let busy = false;          // 서버 응답을 기다리는 중
+let waitSeq = 0;           // 이 번호 이상의 방 상태가 도착할 때까지 입력을 잠급니다
+let waitTimer = null;
+let seenMatch = null;
+let seenEvent = null;
+let seenMove = null;
 
 const $ = (id) => document.getElementById(id);
+const other = (side) => (side === "first" ? "second" : "first");
+const sideName = (side) => (side === "first" ? "선공" : "후공");
+const boardKey = (r, c) => r + "_" + c;
+const serverNow = () => Date.now() + clockOffset;
+const showPiece = (p) => (p === "star" ? "★" : p);
+
+// ===================== 저장소 (새로고침해도 이어하기) =====================
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* 무시 */ } },
+  del(k) { try { localStorage.removeItem(k); } catch (e) { /* 무시 */ } }
+};
 
 // ===================== 사운드 =====================
-
-function initSounds() {
-  const bgm = $("bgm-audio");
-  const sfx = $("sfx-move");
-  if (bgm) bgm.src = BGM_FILE;
-  if (sfx) sfx.src = MOVE_SFX_FILE;
-}
-
 let musicOn = false;
 function toggleMusic() {
   const bgm = $("bgm-audio");
-  if (!bgm) return;
   musicOn = !musicOn;
   if (musicOn) {
     bgm.volume = 0.4;
-    bgm.play().catch(() => { musicOn = false; });
-    $("btn-toggle-music").textContent = "🔊";
+    bgm.play().catch(() => { musicOn = false; $("btn-toggle-music").textContent = "🔈"; });
   } else {
     bgm.pause();
-    $("btn-toggle-music").textContent = "🔈";
+  }
+  $("btn-toggle-music").textContent = musicOn ? "🔊" : "🔈";
+}
+function playMoveSound() {
+  const sfx = $("sfx-move");
+  try { sfx.currentTime = 0; sfx.play().catch(() => {}); } catch (e) { /* 무시 */ }
+}
+
+// ===================== 알림 / 서버 호출 =====================
+let toastTimer = null;
+function toast(message) {
+  $("toast").textContent = message;
+  $("toast").classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").classList.remove("show"), 3500);
+}
+
+function errorText(err) {
+  const msg = (err && err.message) || "";
+  return /[가-힣]/.test(msg) ? msg : "서버와 통신하지 못했습니다. 인터넷 연결을 확인하고 다시 시도해주세요.";
+}
+
+function isLocked() {
+  return busy || (room && (room.seq || 0) < waitSeq);
+}
+
+function updateBusy() {
+  $("busy").style.display = isLocked() ? "" : "none";
+}
+
+// 서버에 요청 하나를 보냅니다. 응답이 오고 화면이 갱신될 때까지 다른 입력을 막습니다.
+async function send(name, data) {
+  if (isLocked()) return null;
+  busy = true;
+  updateBusy();
+  try {
+    const res = (await server[name](data)).data || {};
+    if (res.seq && roomId) {
+      waitSeq = res.seq;
+      clearTimeout(waitTimer);
+      waitTimer = setTimeout(() => { waitSeq = 0; render(); }, 4000);
+    }
+    return res;
+  } catch (err) {
+    toast(errorText(err));
+    return null;
+  } finally {
+    busy = false;
+    render();
+    updateBusy();
   }
 }
 
-function playMoveSound() {
-  const sfx = $("sfx-move");
-  if (!sfx) return;
-  try {
-    sfx.currentTime = 0;
-    sfx.play().catch(() => {});
-  } catch (e) { /* 무시 */ }
-}
+const play = (name, data) => send(name, Object.assign({ roomId, seq: room ? room.seq || 0 : 0 }, data));
 
-function showScreen(name) {
-  ["lobby", "waiting", "placement", "battle", "result"].forEach(s => {
-    $("screen-" + s).style.display = (s === name) ? "" : "none";
+// 서버 함수는 한동안 안 쓰면 잠들어서 첫 호출이 몇 초 걸립니다. 필요하기 전에 미리 깨워 둡니다.
+const lastWarm = {};
+function warm(names) {
+  if (document.hidden || !myUid) return;
+  names.forEach((name) => {
+    if (Date.now() - (lastWarm[name] || 0) < 5 * 60 * 1000) return;
+    lastWarm[name] = Date.now();
+    server[name]({ warm: true }).catch(() => {});
   });
 }
 
-function showError(err) {
-  const msg = (err && err.message) ? err.message : String(err);
-  alert(msg);
+// ===================== 로그인 (익명) =====================
+auth.onAuthStateChanged(async (user) => {
+  if (!user) return;
+  myUid = user.uid;
+  db.ref(".info/serverTimeOffset").on("value", (snap) => { clockOffset = snap.val() || 0; });
+
+  const saved = store.get("jbj_room");
+  if (saved && !roomId) await resumeRoom(saved);
+  $("auth-status").style.display = "none";
+  $("btn-create-room").disabled = false;
+  $("btn-join-room").disabled = false;
+  if (!roomId) warm(["createRoom", "joinRoom"]);
+});
+
+auth.signInAnonymously().catch(() => {
+  $("auth-status").textContent = "서버 연결에 실패했습니다. 새로고침 해주세요.";
+});
+
+// 새로고침했을 때 하던 게임으로 돌아갑니다.
+async function resumeRoom(code) {
+  try {
+    const value = (await db.ref("rooms/" + code).get()).val();
+    const mine = value && value.players && ["host", "guest"].some((k) => value.players[k] && value.players[k].uid === myUid);
+    if (mine) enterRoom(code);
+    else store.del("jbj_room");
+  } catch (e) { /* 로비에서 코드로 다시 들어갈 수 있음 */ }
 }
 
-// ===================== 로그인 (익명) =====================
-// RTDB 보안 규칙과 Cloud Functions가 auth.uid 기반으로 "누가 어떤 말을 볼 수
-// 있는지"를 판단하기 때문에, 방을 만들거나 입장하기 전에 먼저 로그인이 끝나야 합니다.
-
-auth.onAuthStateChanged((user) => {
-  if (user) {
-    CLIENT_ID = user.uid;
-    $("auth-status").style.display = "none";
-    $("btn-create-room").disabled = false;
-    $("btn-join-room").disabled = false;
-  }
-});
-
-auth.signInAnonymously().catch((err) => {
-  $("auth-status").textContent = "서버 연결에 실패했습니다. 새로고침 해주세요. (" + err.message + ")";
-});
-
-// ===================== 방 생성 / 입장 =====================
-
+// ===================== 방 생성 / 입장 / 나가기 =====================
 async function createRoom() {
-  const chips = parseInt($("input-chips").value, 10) || 30;
-  const name = $("input-name").value.trim();
-  $("btn-create-room").disabled = true;
-  try {
-    const res = await createRoomFn({ chips, name });
-    roomId = res.data.roomId;
-    $("room-code-display").textContent = roomId;
-    showScreen("waiting");
-    listenRoom();
-  } catch (err) {
-    showError(err);
-  } finally {
-    $("btn-create-room").disabled = false;
-  }
+  const chips = parseInt($("input-chips").value, 10);
+  if (!(chips >= 5 && chips <= 200)) { toast("시작 칩은 5~200개로 입력해주세요."); return; }
+  const res = await send("createRoom", { chips, name: $("input-name").value.trim() });
+  if (res) enterRoom(res.roomId);
 }
 
 async function joinRoom() {
   const code = $("input-join-code").value.trim().toUpperCase();
-  const name = $("input-name").value.trim();
-  if (!code) { alert("방 코드를 입력하세요."); return; }
-  $("btn-join-room").disabled = true;
+  if (!/^[A-Z0-9]{5}$/.test(code)) { toast("방 코드 5자리를 입력해주세요."); return; }
+  const res = await send("joinRoom", { code, name: $("input-name").value.trim() });
+  if (res) enterRoom(code);
+}
+
+function enterRoom(code) {
+  exitRoom();
+  roomId = code;
+  store.set("jbj_room", code);
+  const roomRef = db.ref("rooms/" + code);
+  const secretRef = db.ref(`privateBoards/${code}/${myUid}`);
+  const lost = () => toast("서버와 연결이 끊어졌습니다. 새로고침 해주세요.");
+  roomRef.on("value", (snap) => {
+    room = snap.val();
+    if (!room) { exitRoom(); showScreen("lobby"); return; }
+    render();
+  }, lost);
+  secretRef.on("value", (snap) => { secret = snap.val(); render(); }, lost);
+  subscriptions = [roomRef, secretRef];
+}
+
+function exitRoom() {
+  subscriptions.forEach((ref) => ref.off());
+  subscriptions = [];
+  store.del("jbj_room");
+  roomId = room = secret = myRole = seenMatch = seenEvent = seenMove = null;
+  waitSeq = 0;
+  updateBusy();
+}
+
+async function leaveRoom() {
+  if (!roomId) return;
+  const code = roomId;
+  if (!(await send("leaveRoom", { roomId: code }))) return;
+  if (roomId === code) exitRoom();
+  showScreen("lobby");
+}
+
+async function resign() {
+  if (confirm("정말 기권할까요? 이번 판은 패배로 끝납니다.")) await send("leaveRoom", { roomId });
+}
+
+async function copyCode() {
   try {
-    await joinRoomFn({ code, name });
-    roomId = code;
-    listenRoom();
-  } catch (err) {
-    showError(err);
-  } finally {
-    $("btn-join-room").disabled = false;
+    await navigator.clipboard.writeText(roomId);
+    toast("방 코드를 복사했습니다: " + roomId);
+  } catch (e) {
+    toast("복사하지 못했습니다. 코드를 직접 전달해주세요: " + roomId);
   }
 }
 
-// ===================== 방 상태 구독 =====================
-// 두 개의 실시간 구독을 유지합니다:
-//  1) rooms/$roomId       -> 공개 상태 (비밀 말 값은 절대 들어있지 않음)
-//  2) privateBoards/$roomId/$내uid/board -> 내 말의 "진짜" 위치->값 매핑
-
-function computeMyRole() {
-  if (!room || !CLIENT_ID) return;
-  if (room.players?.host?.uid === CLIENT_ID) myRole = room.roles ? (room.roles.first === "host" ? "first" : "second") : null;
-  else if (room.players?.guest?.uid === CLIENT_ID) myRole = room.roles ? (room.roles.first === "guest" ? "first" : "second") : null;
-}
-
-function listenRoom() {
-  db.ref("rooms/" + roomId).on("value", (snap) => {
-    room = snap.val();
-    if (!room) return;
-    computeMyRole();
-    render();
-  });
-  db.ref(`privateBoards/${roomId}/${CLIENT_ID}/board`).on("value", (snap) => {
-    myPrivateBoard = snap.val() || {};
-    if (room) render();
+// ===================== 화면 고르기 =====================
+function showScreen(name) {
+  ["lobby", "waiting", "placement", "battle", "result"].forEach((s) => {
+    $("screen-" + s).style.display = s === name ? "" : "none";
   });
 }
-
-// ===================== 렌더링 디스패치 =====================
 
 function render() {
-  if (!room) return;
+  if (!room || !roomId) return;
+  const me = ["host", "guest"].find((k) => room.players[k] && room.players[k].uid === myUid);
+  myRole = room.roles && me ? (room.roles.first === me ? "first" : "second") : null;
 
-  // 재대결로 새 판이 시작되면(matchNumber 증가) 로컬 배치 상태를 초기화합니다.
-  if (room.matchNumber && room.matchNumber !== lastMatchNumber) {
-    lastMatchNumber = room.matchNumber;
-    localPlacement = {};
-    selectedCell = null;
-    selectedBoardCell = null;
+  if (room.matchNumber !== seenMatch) { // 새 판: 지난 판의 선택을 비웁니다
+    seenMatch = room.matchNumber;
+    selectedPiece = selectedCell = betDraft = null;
+    loadDraft();
   }
-
-  if (room.winner) {
-    showScreen("result");
-    renderResult();
-    return;
-  }
+  if (room.turn !== myRole || room.duel) selectedCell = null;
+  if (!room.duel) betDraft = null;
+  noticeChanges();
 
   if (room.status === "waiting") {
-    showScreen("waiting");
     $("room-code-display").textContent = roomId;
-    return;
-  }
-
-  if (room.status === "placement") {
-    showScreen("placement");
+    showScreen("waiting");
+  } else if (room.status === "placement") {
     renderPlacement();
-    return;
-  }
-
-  if (room.status === "battle") {
-    showScreen("battle");
+    showScreen("placement");
+    warm(["submitPlacement", "movePiece", "duelBet", "duelRaise", "duelFold", "duelCall"]);
+  } else if (room.status === "battle") {
     renderBattle();
-    return;
+    showScreen("battle");
+  } else if (room.status === "finished") {
+    renderResult();
+    showScreen("result");
   }
+  updateTimers();
+  updateBusy();
 }
 
-// ===================== 배치 단계 =====================
-// 확정 버튼을 누르기 전까지는 서버에 아무것도 보내지 않는 완전한 로컬 상태입니다.
-
-const ALL_PIECES = ["A","2","3","4","5","6","7","8","9","10","J","Q","K","star"];
-
-function homeCellsFor(role) {
-  const rows = role === "first" ? [7, 8] : [0, 1];
-  const cells = [];
-  for (const r of rows) for (let c = 0; c < 7; c++) cells.push([r, c]);
-  return cells;
+// 상대가 움직였을 때 효과음, 결투가 끝났을 때 알림
+function noticeChanges() {
+  const move = room.lastMove ? JSON.stringify(room.lastMove) + room.turnNumber : "";
+  if (seenMove !== null && move && move !== seenMove && room.lastMove.by !== myRole) playMoveSound();
+  seenMove = move;
+  const event = room.lastEvent ? room.lastEvent.n : 0;
+  if (seenEvent !== null && event && event !== seenEvent) {
+    toast(eventText(room.lastEvent));
+    ["last-event", "result-event"].forEach((id) => {
+      $(id).classList.remove("flash");
+      void $(id).offsetWidth;
+      $(id).classList.add("flash");
+    });
+  }
+  seenEvent = event;
 }
 
-function renderPlacement() {
-  const myDone = room.placementDone?.[myRole];
-  const oppRole = myRole === "first" ? "second" : "first";
-  const oppDone = room.placementDone?.[oppRole];
-
-  $("placement-status").textContent = myDone
-    ? (oppDone ? "상대도 배치를 완료했습니다. 전투를 시작합니다..." : "배치 완료! 상대를 기다리는 중...")
-    : "말을 팔레트에서 선택한 뒤, 자신의 진영 칸을 클릭해 배치하세요. (14칸 모두 채워야 확정 가능)";
-
-  const used = new Set(Object.values(localPlacement));
-  const palette = $("placement-palette");
-  palette.innerHTML = "";
-  ALL_PIECES.forEach(p => {
-    if (used.has(p)) return;
-    const btn = document.createElement("div");
-    btn.className = "piece-chip" + (selectedCell === p ? " selected" : "");
-    btn.textContent = p === "star" ? "★" : p;
-    btn.onclick = () => { selectedCell = (selectedCell === p) ? null : p; renderPlacement(); };
-    palette.appendChild(btn);
-  });
-
-  const board = $("placement-board");
-  board.innerHTML = "";
-  board.style.pointerEvents = myDone ? "none" : "";
-  const myCells = new Set(homeCellsFor(myRole).map(([r,c]) => r + "," + c));
-
-  for (let r = 0; r < 9; r++) {
-    for (let c = 0; c < 7; c++) {
-      const cell = document.createElement("div");
-      cell.className = "cell";
-      const key = r + "," + c;
-      if (myCells.has(key)) {
-        cell.classList.add("mine-zone");
-        const piece = localPlacement[key];
-        if (piece) {
-          cell.appendChild(makePieceEl(piece, true));
-          cell.onclick = () => { delete localPlacement[key]; renderPlacement(); };
-        } else {
-          cell.onclick = () => {
-            if (!selectedCell || myDone) return;
-            localPlacement[key] = selectedCell;
-            selectedCell = null;
-            playMoveSound();
-            renderPlacement();
-          };
-        }
-      } else {
-        cell.classList.add("dim-zone");
-      }
-      board.appendChild(cell);
-    }
-  }
-
-  const allFilled = Object.keys(localPlacement).length === 14;
-  $("btn-confirm-placement").disabled = !allFilled || myDone;
-
-  // 선공(아래 진영, first)은 배치할 칸이 보드 아래쪽에 있어서, 팔레트가 보드 위에
-  // 있으면 마우스를 매번 멀리 움직여야 합니다. 선공일 때만 팔레트를 보드 아래로
-  // 옮겨서 자기 진영과 가깝게 둡니다. 후공(위 진영)은 기존 그대로 팔레트가 위에 있습니다.
-  const panel = document.querySelector("#screen-placement .panel");
-  const paletteEl = $("placement-palette");
-  const boardFrame = board.closest(".board-frame") || board;
-  if (panel && paletteEl && boardFrame) {
-    if (myRole === "first") {
-      panel.insertBefore(boardFrame, paletteEl);
-    } else {
-      panel.insertBefore(paletteEl, boardFrame);
-    }
-  }
+function nameOf(side) {
+  const player = room.players[room.roles[side]];
+  return (player && player.name) || sideName(side);
 }
 
-async function confirmPlacement() {
-  if (Object.keys(localPlacement).length !== 14) return;
-  $("btn-confirm-placement").disabled = true;
-  try {
-    await submitPlacementFn({ roomId, placement: localPlacement });
-  } catch (err) {
-    showError(err);
-    $("btn-confirm-placement").disabled = false;
-  }
+// ===================== 말 / 판 그리기 =====================
+const isBlack = (v) => v === "black" || ["2", "4", "6", "8", "10", "Q"].includes(v);
+const pieceImage = (v) => (v === "star" ? "assets/star.png" : isBlack(v) ? "assets/black.png" : "assets/white.png");
+
+// 화면에 그릴 말 정보: 내 말이거나 공개된 말이면 숫자까지, 아니면 색만
+function pieceInfo(occ) {
+  if (!occ) return null;
+  const mine = occ.owner === myRole;
+  let value = occ.revealed ? occ.piece : null;
+  if (!value && mine && secret && secret.match === room.matchNumber) value = secret.pieces[occ.id];
+  return { mine, value: value || null, color: occ.color, revealed: !!occ.revealed };
 }
 
-// ===================== 전투 단계 =====================
-
-function boardKey(r, c) { return r + "_" + c; }
-
-function makePieceEl(piece, alwaysShowRank) {
+// 내 말은 파란 테두리, 상대 말은 빨간 테두리로 구분합니다.
+function makePiece(info) {
   const wrap = document.createElement("div");
-  wrap.className = "piece";
+  wrap.className = "piece " + (info.mine ? "mine" : "theirs") + (info.revealed ? " revealed" : "");
   const img = document.createElement("img");
-  img.src = pieceImageSrc(piece);
+  img.src = pieceImage(info.value || info.color);
+  img.alt = "";
   wrap.appendChild(img);
-  if (alwaysShowRank && piece !== "star") {
+  if (info.value && info.value !== "star") {
     const label = document.createElement("span");
     label.className = "piece-rank";
-    label.textContent = piece;
+    label.textContent = info.value;
     wrap.appendChild(label);
   }
   return wrap;
 }
 
-// 실제 말 값("A","2",..,"K","star") 또는 색깔 카테고리("black","white","star")를
-// 받아서 알맞은 이미지 경로를 돌려줍니다.
-function pieceImageSrc(value) {
-  if (value === "star") return "assets/star.png";
-  if (value === "black") return "assets/black.png";
-  if (value === "white") return "assets/white.png";
-  const isEven = ["2","4","6","8","10","Q"].includes(value);
-  return isEven ? "assets/black.png" : "assets/white.png";
-}
-
-// 아직 결투로 숫자가 드러나지 않은 상대 말: 정확한 숫자는 모르지만, 이 게임은
-// 원래부터 흑/백/★ 색깔은 항상 보이는 심리전 규칙이라 색깔 이미지는 그대로
-// 보여주고, 숫자만 가립니다 (랭크 텍스트 없이 이미지만).
-function makeColorOnlyPieceEl(color) {
-  const wrap = document.createElement("div");
-  wrap.className = "piece";
-  const img = document.createElement("img");
-  img.src = pieceImageSrc(color);
-  wrap.appendChild(img);
-  return wrap;
-}
-
-// 아직 색깔 정보조차 없는 극히 드문 과도 상태(로딩 중)를 위한 대체 표시.
-function makeHiddenPieceEl() {
-  const wrap = document.createElement("div");
-  wrap.className = "piece piece-hidden";
-  return wrap;
-}
-
-// 결투가 벌어지는 칸: 공격자 말(왼쪽 반)과 수비자 말(오른쪽 반)을 한 칸 안에
-// 겹쳐서 보여줍니다. 각 절반은 pieceAt()이 돌려주는 정보를 그대로 따라
-// (내 말/공개된 말이면 숫자까지, 아니면 색깔만) 표시합니다.
-function makeDuelPairEl(attackerInfo, defenderInfo) {
-  const wrap = document.createElement("div");
-  wrap.className = "duel-pair";
-  wrap.appendChild(makeDuelHalf(attackerInfo, "left"));
-  wrap.appendChild(makeDuelHalf(defenderInfo, "right"));
-  return wrap;
-}
-
-function makeDuelHalf(info, side) {
-  const half = document.createElement("div");
-  half.className = "duel-half duel-half-" + side;
-  if (info && info.piece) {
-    half.style.backgroundImage = `url(${pieceImageSrc(info.piece)})`;
-    if (info.mine || info.revealed) {
-      const label = document.createElement("span");
-      label.className = "piece-rank";
-      label.textContent = info.piece === "star" ? "★" : info.piece;
-      half.appendChild(label);
+// 어느 쪽이든 내 진영이 항상 아래에 오도록 후공은 판을 180도 돌려서 봅니다.
+function drawBoard(el, paint) {
+  el.innerHTML = "";
+  for (let i = 0; i < ROWS; i++) {
+    for (let j = 0; j < COLS; j++) {
+      const r = myRole === "second" ? ROWS - 1 - i : i;
+      const c = myRole === "second" ? COLS - 1 - j : j;
+      const cell = document.createElement("div");
+      cell.className = "cell";
+      cell.dataset.cell = boardKey(r, c);
+      paint(cell, r, c);
+      el.appendChild(cell);
     }
-  } else if (info && info.color) {
-    half.style.backgroundImage = `url(${pieceImageSrc(info.color)})`;
-  } else {
-    half.classList.add("piece-hidden");
   }
-  return half;
 }
 
-// 화면에 그릴 말 정보를 계산합니다. 내 말이면 내 개인 경로(myPrivateBoard)에서
-// 진짜 값을 가져오고, 상대의 아직 공개되지 않은 말이면 색깔(흑/백/★)만 알 수
-// 있고 정확한 숫자는 결투로 밝혀지기 전까지 알 수 없습니다.
-function pieceAt(key) {
-  const occ = room.board[key];
-  if (!occ) return null;
-  if (occ.revealed) {
-    return { owner: occ.owner, piece: occ.piece, color: null, revealed: true, mine: occ.owner === myRole };
+// ===================== 배치 단계 =====================
+const draftKey = () => `jbj_draft_${roomId}_${room.matchNumber}`;
+function loadDraft() {
+  localPlacement = {};
+  try { localPlacement = JSON.parse(store.get("jbj_draft_key") === draftKey() ? store.get("jbj_draft") : "{}") || {}; } catch (e) { /* 무시 */ }
+}
+function saveDraft() {
+  store.set("jbj_draft_key", draftKey());
+  store.set("jbj_draft", JSON.stringify(localPlacement));
+}
+
+function renderPlacement() {
+  const done = room.placementDone && room.placementDone[myRole];
+  const rivalDone = room.placementDone && room.placementDone[other(myRole)];
+  const locked = done || isLocked();
+  const saved = secret && secret.match === room.matchNumber ? secret.placement : null;
+  const placement = {};
+  if (done && saved) for (const k in saved) placement[k.replace("_", ",")] = saved[k];
+  else Object.assign(placement, localPlacement);
+
+  $("placement-role").textContent = `나는 ${sideName(myRole)} · 상대는 ${nameOf(other(myRole))}`;
+  $("placement-status").textContent = done
+    ? "배치 완료! 상대를 기다리는 중..."
+    : "아래에서 말을 고른 뒤 내 진영 칸을 눌러 배치하세요." + (rivalDone ? " (상대는 배치를 끝냈습니다)" : "");
+
+  const home = new Set(homeCells(myRole).map(({ r, c }) => r + "," + c));
+  drawBoard($("placement-board"), (cell, r, c) => {
+    const key = r + "," + c;
+    if (!home.has(key)) return;
+    cell.classList.add("mine-zone");
+    const piece = placement[key];
+    if (piece) cell.appendChild(makePiece({ mine: true, value: piece }));
+    if (locked) return;
+    cell.classList.add("clickable");
+    cell.onclick = () => {
+      if (selectedPiece) { // 이미 말이 있는 칸이면 그 말은 팔레트로 돌아갑니다
+        localPlacement[key] = selectedPiece;
+        selectedPiece = null;
+        playMoveSound();
+      } else if (piece) {
+        delete localPlacement[key];
+        selectedPiece = piece;
+      }
+      saveDraft();
+      renderPlacement();
+    };
+  });
+
+  const used = new Set(Object.values(placement));
+  $("placement-palette").innerHTML = "";
+  PIECE_ORDER.filter((p) => !used.has(p)).forEach((p) => {
+    const chip = document.createElement("button");
+    chip.className = "piece-chip" + (selectedPiece === p ? " selected" : "");
+    chip.textContent = showPiece(p);
+    chip.disabled = locked;
+    chip.onclick = () => { selectedPiece = selectedPiece === p ? null : p; renderPlacement(); };
+    $("placement-palette").appendChild(chip);
+  });
+  $("btn-random-placement").disabled = locked || used.size === PIECE_ORDER.length;
+  $("btn-confirm-placement").disabled = locked || used.size !== PIECE_ORDER.length;
+}
+
+function fillRandom() {
+  const used = new Set(Object.values(localPlacement));
+  const rest = PIECE_ORDER.filter((p) => !used.has(p));
+  for (let i = rest.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [rest[i], rest[j]] = [rest[j], rest[i]];
   }
-  if (occ.owner === myRole) {
-    const piece = myPrivateBoard ? myPrivateBoard[key] : undefined;
-    return { owner: occ.owner, piece: piece || null, color: null, revealed: false, mine: true };
+  homeCells(myRole).forEach(({ r, c }) => {
+    if (!localPlacement[r + "," + c]) localPlacement[r + "," + c] = rest.pop();
+  });
+  selectedPiece = null;
+  saveDraft();
+  renderPlacement();
+}
+
+const confirmPlacement = () => play("submitPlacement", { placement: localPlacement });
+
+// ===================== 전투 단계 =====================
+const sameCell = (a, r, c) => !!a && a.r === r && a.c === c;
+
+function paintBattleCell(cell, r, c) {
+  const board = room.board || {};
+  const duel = room.duel;
+  const occ = board[boardKey(r, c)];
+  if (room.lastMove && (sameCell(room.lastMove.from, r, c) || sameCell(room.lastMove.to, r, c))) cell.classList.add("last-move");
+
+  if (duel && sameCell(duel.pos, r, c)) { // 결투 중인 칸: 공격자(왼쪽)와 수비자(오른쪽)
+    const pair = document.createElement("div");
+    pair.className = "duel-pair";
+    pair.appendChild(makePiece(pieceInfo(board[boardKey(duel.from.r, duel.from.c)])));
+    pair.appendChild(makePiece(pieceInfo(occ)));
+    cell.appendChild(pair);
+  } else if (occ && !(duel && sameCell(duel.from, r, c))) {
+    cell.appendChild(makePiece(pieceInfo(occ)));
   }
-  return { owner: occ.owner, piece: null, color: occ.color || null, revealed: false, mine: false };
 }
 
 function renderBattle() {
-  const board = $("battle-board");
-  board.innerHTML = "";
-  const oppRole = myRole === "first" ? "second" : "first";
-
+  const rival = other(myRole);
+  $("name-mine").textContent = `나 (${sideName(myRole)})`;
+  $("name-opp").textContent = `${nameOf(rival)} (${sideName(rival)})`;
   $("chip-mine").textContent = room.chips[myRole];
-  $("chip-opp").textContent = room.chips[oppRole];
-  const activeSide = room.duel ? room.duel.turnToAct : room.turn;
+  $("chip-opp").textContent = room.chips[rival];
+
+  const myTurn = (room.duel ? room.duel.turnToAct : room.turn) === myRole;
   $("turn-indicator").textContent = room.duel
-    ? (activeSide === myRole ? "결투 중 - 내 선택 차례" : "결투 중 - 상대 선택 대기")
-    : (activeSide === myRole ? "내 차례입니다" : "상대 차례입니다");
-  $("turn-indicator").className = activeSide === myRole ? "my-turn" : "opp-turn";
+    ? (myTurn ? "결투 중 - 내가 결정할 차례" : "결투 중 - 상대가 결정하는 중")
+    : (myTurn ? "내 차례입니다" : "상대 차례입니다");
+  $("turn-indicator").className = "turn-indicator " + (myTurn ? "my-turn" : "opp-turn");
 
-  const duel = room.duel;
-
-  for (let r = 0; r < 9; r++) {
-    for (let c = 0; c < 7; c++) {
-      const cell = document.createElement("div");
-      cell.className = "cell";
-      const key = boardKey(r, c);
-
-      if (duel && duel.pos.r === r && duel.pos.c === c) {
-        // 결투가 벌어지고 있는 칸: 공격자가 이 칸으로 "들어온" 상태를 보여주기 위해
-        // 원래 칸(from)의 공격자 말과, 이 칸의 수비자 말을 반씩 겹쳐서 표시합니다.
-        const attackerInfo = pieceAt(boardKey(duel.from.r, duel.from.c));
-        const defenderInfo = pieceAt(key);
-        cell.appendChild(makeDuelPairEl(attackerInfo, defenderInfo));
-      } else if (duel && duel.from.r === r && duel.from.c === c) {
-        // 공격자 말은 결투가 끝날 때까지 위 칸에 겹쳐서 표시되므로, 원래 있던
-        // 칸은 비워둡니다 (어느 말이 들어갔는지 헷갈리지 않도록).
-      } else {
-        const info = pieceAt(key);
-        if (info) {
-          if (info.piece) {
-            // 내 말이거나, 결투로 이미 공개된 말 - 정확한 숫자까지 보여줍니다.
-            cell.appendChild(makePieceEl(info.piece, info.mine || info.revealed));
-          } else if (info.color) {
-            // 아직 결투 전인 상대 말 - 흑/백/★ 색깔은 보여주되 숫자는 가립니다.
-            cell.appendChild(makeColorOnlyPieceEl(info.color));
-          } else {
-            // 색깔 정보조차 아직 안 온 극히 짧은 과도 상태
-            cell.appendChild(makeHiddenPieceEl());
-          }
-        }
+  const canMove = myTurn && !room.duel && !isLocked();
+  if (!canMove) selectedCell = null;
+  drawBoard($("battle-board"), (cell, r, c) => {
+    paintBattleCell(cell, r, c);
+    if (!canMove) return;
+    const occ = room.board[boardKey(r, c)];
+    const mine = occ && occ.owner === myRole;
+    const reachable = selectedCell && !mine && Math.max(Math.abs(selectedCell.r - r), Math.abs(selectedCell.c - c)) === 1;
+    if (sameCell(selectedCell, r, c)) cell.classList.add("selected");
+    if (reachable) cell.classList.add(occ ? "can-attack" : "can-move");
+    if (mine || reachable) cell.classList.add("clickable");
+    cell.onclick = () => {
+      if (mine) {
+        selectedCell = sameCell(selectedCell, r, c) ? null : { r, c };
+        renderBattle();
+      } else if (reachable) {
+        const from = selectedCell;
+        selectedCell = null;
+        playMoveSound();
+        play("movePiece", { from, to: { r, c } });
+        renderBattle();
+      } else if (selectedCell) {
+        selectedCell = null;
+        renderBattle();
       }
+    };
+  });
 
-      if (selectedBoardCell && selectedBoardCell.r === r && selectedBoardCell.c === c) {
-        cell.classList.add("selected");
-      }
-      cell.onclick = () => onBattleCellClick(r, c);
-      board.appendChild(cell);
-    }
-  }
+  const goal = room.goalPending || {};
+  const danger = goal[rival] && room.turn === myRole;
+  const chance = goal[myRole] && room.turn === rival;
+  $("goal-warning").style.display = danger || chance ? "" : "none";
+  $("goal-warning").classList.toggle("chance", !danger);
+  $("goal-warning").textContent = danger
+    ? "⚠ 상대 말이 내 끝줄에 도착했습니다! 이번 턴에 없애지 못하면 패배합니다."
+    : "내 말이 상대 끝줄에 도착했습니다! 상대가 이번 턴에 없애지 못하면 승리합니다.";
 
+  $("last-event").style.display = room.lastEvent && !room.duel ? "" : "none";
+  $("last-event").textContent = room.lastEvent ? "지난 결투: " + eventText(room.lastEvent) : "";
   renderDuel();
-  updateTimerDisplay();
-}
-
-function onBattleCellClick(r, c) {
-  if (room.duel) return; // 결투 중엔 이동 불가
-  if (room.turn !== myRole) return;
-
-  const key = boardKey(r, c);
-  const occ = room.board[key];
-
-  if (!selectedBoardCell) {
-    if (occ && occ.owner === myRole) {
-      selectedBoardCell = { r, c };
-      render();
-    }
-    return;
-  }
-
-  if (selectedBoardCell.r === r && selectedBoardCell.c === c) {
-    selectedBoardCell = null; render(); return;
-  }
-  if (occ && occ.owner === myRole) {
-    selectedBoardCell = { r, c }; render(); return;
-  }
-
-  const { r: fr, c: fc } = selectedBoardCell;
-  if (Math.abs(fr - r) > 1 || Math.abs(fc - c) > 1) { return; }
-
-  playMoveSound();
-  performMove(fr, fc, r, c);
-  selectedBoardCell = null;
-}
-
-async function performMove(fr, fc, tr, tc) {
-  try {
-    await movePieceFn({ roomId, from: { r: fr, c: fc }, to: { r: tr, c: tc } });
-  } catch (err) {
-    showError(err);
-  }
 }
 
 // ===================== 결투(배팅) 단계 =====================
-
 function renderDuel() {
-  const box = $("duel-box");
-  if (!room.duel) { box.style.display = "none"; return; }
-  box.style.display = "";
   const d = room.duel;
-  const oppRole = myRole === "first" ? "second" : "first";
-  const attackerLabel = d.attacker === "first" ? "선" : "후";
-  const defenderLabel = d.defender === "first" ? "선" : "후";
-
-  $("duel-title").textContent = `결투! (${attackerLabel} ➜ ${defenderLabel})`;
+  $("duel-box").style.display = d ? "" : "none";
+  if (!d) return;
+  const rival = other(myRole);
+  const attacking = d.attacker === myRole;
+  $("duel-title").textContent = attacking ? "결투! (내가 공격)" : "결투! (상대가 공격)";
   $("duel-pot").textContent = d.contrib.first + d.contrib.second;
-  $("duel-my-contrib").textContent = d.contrib[myRole] || 0;
-  $("duel-opp-contrib").textContent = d.contrib[oppRole] || 0;
+  $("duel-my-contrib").textContent = d.contrib[myRole];
+  $("duel-opp-contrib").textContent = d.contrib[rival];
+
+  const attacker = pieceInfo(room.board[boardKey(d.from.r, d.from.c)]);
+  const defender = pieceInfo(room.board[boardKey(d.pos.r, d.pos.c)]);
+  const versus = $("duel-versus");
+  versus.innerHTML = "";
+  versus.appendChild(makePiece(attacking ? attacker : defender));
+  versus.appendChild(document.createTextNode("VS"));
+  versus.appendChild(makePiece(attacking ? defender : attacker));
 
   const actions = $("duel-actions");
   actions.innerHTML = "";
-
   if (d.turnToAct !== myRole) {
-    const waitMsg = document.createElement("p");
-    waitMsg.textContent = "상대의 결정을 기다리는 중...";
-    actions.appendChild(waitMsg);
+    actions.textContent = "상대의 결정을 기다리는 중...";
     return;
   }
-
-  const oppRemaining = room.chips[oppRole];
-  const myRemaining = room.chips[myRole];
-
-  if (d.stage === "opening" && myRole === d.attacker) {
-    const max = Math.max(1, oppRemaining);
+  const locked = isLocked();
+  const button = (text, onclick, cls) => {
+    const b = document.createElement("button");
+    b.textContent = text;
+    b.className = cls || "";
+    b.disabled = locked;
+    b.onclick = onclick;
+    return b;
+  };
+  // 칩 개수를 입력하고 보내는 줄
+  const amountRow = (max, label, name) => {
+    const row = document.createElement("div");
+    row.className = "bet-row";
     const input = document.createElement("input");
-    input.type = "number"; input.min = 1; input.max = max; input.value = 1;
-    input.id = "duel-bet-input";
-    const btn = document.createElement("button");
-    btn.textContent = `배팅 (1~${max})`;
-    btn.onclick = () => duelOpeningBet(clampInt(input.value, 1, max));
-    actions.appendChild(input); actions.appendChild(btn);
-  } else {
-    const callBtn = document.createElement("button");
-    const diff = (d.contrib[oppRole] || 0) - (d.contrib[myRole] || 0);
-    callBtn.textContent = `콜 (${diff}칩 추가)`;
-    callBtn.onclick = () => duelCall();
-    actions.appendChild(callBtn);
+    Object.assign(input, { type: "number", min: 1, max, disabled: locked, value: betDraft === null ? 1 : betDraft });
+    input.setAttribute("aria-label", label);
+    input.oninput = () => { betDraft = input.value; };
+    input.onfocus = () => setTimeout(() => input.select(), 0); // 누르고 바로 숫자를 치면 새 값이 되도록
+    const submit = () => {
+      const n = Number(input.value);
+      if (!Number.isInteger(n) || n < 1 || n > max) { toast(`1~${max} 사이의 숫자를 입력해주세요.`); return; }
+      betDraft = null;
+      play(name, { amount: n });
+    };
+    row.append(input, button(`${label} (1~${max})`, submit));
+    return row;
+  };
 
-    // 서버 쪽 duelRaise와 동일한 캡: 내가 낼 수 있는 만큼이면서, 상대가 콜(올인
-    // 포함)로 받아줄 수 있는 만큼(=상대의 남은 칩)을 넘을 수 없습니다.
-    const raiseMax = Math.max(1, Math.min(myRemaining - Math.max(0, diff), oppRemaining));
-    if (raiseMax >= 1 && oppRemaining > 0) {
-      const input = document.createElement("input");
-      input.type = "number"; input.min = 1; input.max = raiseMax; input.value = 1;
-      input.id = "duel-raise-input";
-      const raiseBtn = document.createElement("button");
-      raiseBtn.textContent = `레이즈 (추가 1~${raiseMax})`;
-      raiseBtn.onclick = () => duelRaise(clampInt(input.value, 1, raiseMax));
-      actions.appendChild(input); actions.appendChild(raiseBtn);
-    }
+  const mine = room.chips[myRole];
+  const theirs = room.chips[rival];
+  if (d.stage === "opening") {
+    const max = Math.min(mine, theirs);
+    if (max >= 1) actions.appendChild(amountRow(max, "배팅", "duelBet"));
+    else actions.appendChild(button("추가 배팅 없이 진행", () => play("duelBet", { amount: 0 })));
+    return;
+  }
+  const gap = d.contrib[rival] - d.contrib[myRole];
+  const raiseMax = Math.min(mine - gap, theirs);
+  const row = document.createElement("div");
+  row.className = "bet-row";
+  row.append(button(gap ? `콜 (${gap}칩 추가)` : "콜", () => play("duelCall")), button("폴드", () => play("duelFold"), "danger"));
+  actions.appendChild(row);
+  if (raiseMax >= 1) actions.appendChild(amountRow(raiseMax, "레이즈", "duelRaise"));
+}
 
-    const foldBtn = document.createElement("button");
-    foldBtn.textContent = "폴드";
-    foldBtn.className = "danger";
-    foldBtn.onclick = () => duelFold();
-    actions.appendChild(foldBtn);
+// 결투 결과 문장. 콜로 진 말의 숫자는 룰에 따라 알려주지 않습니다.
+function eventText(e) {
+  if (e.type === "star") return "★ 자폭! 두 말이 함께 제거되었습니다.";
+  if (e.type === "draw") return "무승부! 같은 숫자라 두 말 모두 제거되고 칩은 돌려받았습니다.";
+  const won = e.winner === myRole;
+  if (e.type === "call") {
+    return won ? `승리! (내 말 ${e.piece}) 칩 ${e.amount}개를 얻었습니다.` : `패배. (상대 말 ${e.piece}) 칩 ${e.amount}개를 잃었습니다.`;
+  }
+  const bonus = e.bonus ? ` 2의 폴드 보너스로 ${e.bonus}개를 더 ${won ? "얻었습니다" : "잃었습니다"}.` : "";
+  return (won ? `상대가 폴드해 칩 ${e.amount}개를 얻었습니다.` : `폴드해서 칩 ${e.amount}개를 잃었습니다.`) + bonus;
+}
+
+// ===================== 타이머 =====================
+function showRemain(el, startedAt, limit) {
+  const remain = Math.min(limit, Math.max(0, limit - (serverNow() - startedAt)));
+  const sec = Math.ceil(remain / 1000);
+  el.textContent = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+  el.parentElement.classList.toggle("urgent", sec <= 30);
+  return serverNow() - startedAt - limit; // 넘긴 시간(ms). 음수면 아직 남음
+}
+
+let lastClaim = 0;
+function claimTimeout() {
+  if (Date.now() - lastClaim < 4000) return;
+  lastClaim = Date.now();
+  server.claimForfeit({ roomId }).catch(() => {});
+}
+
+function updateTimers() {
+  if (!room || !myRole) return;
+  if (room.status === "battle") {
+    const over = showRemain($("timer-display"), room.duel ? room.duel.actStartedAt : room.turnStartedAt, TURN_LIMIT_MS);
+    if (over > 2500) claimTimeout();
+    warm(["movePiece", "duelBet", "duelRaise", "duelFold", "duelCall"]);
+  } else if (room.status === "placement") {
+    const over = showRemain($("placement-timer"), room.placementStartedAt, PLACEMENT_LIMIT_MS);
+    if (over > 0 && over < 6000 && !room.placementDone[myRole] && !isLocked()) { // 시간 종료: 남은 말을 채워서 자동 확정
+      fillRandom();
+      confirmPlacement();
+    } else if (over > 8500) claimTimeout();
   }
 }
-
-function clampInt(v, min, max) {
-  v = parseInt(v, 10);
-  if (isNaN(v)) v = min;
-  return Math.max(min, Math.min(max, v));
-}
-
-async function duelOpeningBet(amount) {
-  try { await duelBetFn({ roomId, amount }); } catch (err) { showError(err); }
-}
-async function duelCall() {
-  try { await duelCallFn({ roomId }); } catch (err) { showError(err); }
-}
-async function duelRaise(amount) {
-  try { await duelRaiseFn({ roomId, amount }); } catch (err) { showError(err); }
-}
-async function duelFold() {
-  try { await duelFoldFn({ roomId }); } catch (err) { showError(err); }
-}
-
-// ===================== 타이머 (3분 제한) =====================
-
-let lastForfeitAttempt = 0;
-let timerInterval = setInterval(() => {
-  if (!room || room.status !== "battle" || room.winner) return;
-  const deadlineBase = room.duel ? room.duel.lastActionDeadline : room.turnStartedAt;
-  if (!deadlineBase) return;
-  const elapsed = Date.now() - deadlineBase;
-  if (elapsed > TURN_LIMIT_MS && Date.now() - lastForfeitAttempt > 3000) {
-    lastForfeitAttempt = Date.now();
-    claimForfeitFn({ roomId }).catch(() => {});
-  }
-  updateTimerDisplay();
-}, 1000);
-
-function updateTimerDisplay() {
-  if (!room || room.status !== "battle") return;
-  const deadlineBase = room.duel ? room.duel.lastActionDeadline : room.turnStartedAt;
-  if (!deadlineBase) return;
-  const remain = Math.max(0, TURN_LIMIT_MS - (Date.now() - deadlineBase));
-  const sec = Math.floor(remain / 1000);
-  const m = Math.floor(sec / 60), s = sec % 60;
-  const el = $("timer-display");
-  if (el) el.textContent = `${m}:${String(s).padStart(2, "0")}`;
-}
+setInterval(updateTimers, 500);
 
 // ===================== 결과 화면 =====================
-
 function renderResult() {
+  const draw = room.winner === "draw";
   const won = room.winner === myRole;
-  $("result-title").textContent = won ? "🎉 승리했습니다!" : "패배했습니다.";
-  const reasons = { chips: "상대의 모든 칩을 획득", goal: "상대 진영 끝에서 1턴 생존", elimination: "상대의 모든 말을 제거", timeout: "상대의 제한시간 초과" };
-  $("result-reason").textContent = "승리 조건: " + (reasons[room.winReason] || room.winReason);
+  $("result-title").textContent = draw ? "무승부입니다" : won ? "🎉 승리했습니다!" : "패배했습니다";
+  const reasons = {
+    chips: ["상대의 칩을 모두 땄습니다.", "칩을 모두 잃었습니다."],
+    goal: ["내 말이 상대 진영 끝줄에서 1턴을 버텼습니다.", "상대 말이 내 진영 끝줄에서 1턴을 버텼습니다."],
+    elimination: ["상대의 말을 모두 제거했습니다.", "내 말이 모두 제거되었습니다."],
+    timeout: ["상대가 제한시간 3분을 넘겼습니다.", "제한시간 3분을 넘겼습니다."],
+    resign: ["상대가 기권했습니다.", "기권했습니다."],
+    wipeout: ["양쪽 말이 모두 사라졌고, 내 칩이 더 많습니다.", "양쪽 말이 모두 사라졌고, 상대 칩이 더 많습니다."]
+  };
+  $("result-reason").textContent = draw ? "양쪽 말이 모두 사라졌고 칩 개수도 같습니다." : (reasons[room.winReason] || ["", ""])[won ? 0 : 1];
+  $("result-chips").textContent = `남은 칩 - 나 ${room.chips[myRole]} : ${room.chips[other(myRole)]} ${nameOf(other(myRole))}`;
+  $("result-event").style.display = room.lastEvent ? "" : "none";
+  $("result-event").textContent = room.lastEvent ? "마지막 결투: " + eventText(room.lastEvent) : "";
+
+  const me = room.roles[myRole];
+  const rival = me === "host" ? "guest" : "host";
+  const gone = room.left && room.left[rival];
+  const asked = room.rematch && room.rematch[me];
+  const invited = room.rematch && room.rematch[rival];
+  $("btn-rematch").disabled = !!(gone || asked || isLocked());
+  $("btn-rematch").textContent = invited ? "재대결 수락하기" : "다시하기 (재대결)";
+  $("rematch-status").textContent = gone ? "상대가 방을 나갔습니다."
+    : asked ? "상대의 수락을 기다리는 중..."
+    : invited ? "상대가 재대결을 원합니다!"
+    : draw ? "다음 판은 선공과 후공이 바뀝니다." : "다음 판은 이긴 사람이 후공, 진 사람이 선공입니다.";
+
+  drawBoard($("result-board"), paintBattleCell);
 }
 
-// ===================== 재대결(게임 재시작) =====================
-
-async function rematch() {
-  $("btn-rematch").disabled = true;
-  try {
-    await rematchFn({ roomId });
-  } catch (err) {
-    showError(err);
-  } finally {
-    $("btn-rematch").disabled = false;
-  }
-}
-
-// ===================== 이벤트 바인딩 =====================
-
+// ===================== 버튼 연결 =====================
 window.addEventListener("DOMContentLoaded", () => {
-  initSounds();
+  $("bgm-audio").src = BGM_FILE;
+  $("sfx-move").src = MOVE_SFX_FILE;
+  $("input-name").value = store.get("jbj_name") || "";
+  $("input-name").onchange = () => store.set("jbj_name", $("input-name").value.trim());
   $("btn-create-room").onclick = createRoom;
   $("btn-join-room").onclick = joinRoom;
+  $("btn-copy-code").onclick = copyCode;
+  $("btn-cancel-room").onclick = leaveRoom;
+  $("btn-random-placement").onclick = fillRandom;
   $("btn-confirm-placement").onclick = confirmPlacement;
-  $("btn-copy-code").onclick = () => {
-    navigator.clipboard.writeText(roomId);
-    alert("방 코드가 복사되었습니다: " + roomId);
-  };
-  $("btn-rematch").onclick = rematch;
-  $("btn-back-lobby").onclick = () => location.reload();
+  document.querySelectorAll(".btn-resign").forEach((b) => { b.onclick = resign; });
+  $("btn-rematch").onclick = () => play("rematch");
+  $("btn-back-lobby").onclick = leaveRoom;
   $("btn-toggle-music").onclick = toggleMusic;
+  $("btn-rules").onclick = () => { $("rules-dialog").showModal(); $("rules-dialog").scrollTop = 0; };
+  $("btn-close-rules").onclick = () => $("rules-dialog").close();
 });

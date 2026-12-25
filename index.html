@@ -4,39 +4,45 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>플레잉배팅장기</title>
-<link rel="stylesheet" href="style.css">
+<link rel="icon" href="assets/star.png">
+<link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
 
 <header>
   <h1>♟ 플레잉배팅장기</h1>
-  <button id="btn-toggle-music" class="music-toggle" title="배경음악 켜기/끄기">🔈</button>
+  <div class="header-buttons">
+    <button id="btn-rules" class="header-btn">룰</button>
+    <button id="btn-toggle-music" class="header-btn" title="배경음악 켜기/끄기">🔈</button>
+  </div>
 </header>
 
 <!-- 사운드: 실제 파일명은 app.js 상단의 BGM_FILE / MOVE_SFX_FILE 값만 바꾸면 됩니다. -->
-<audio id="bgm-audio" loop preload="auto"></audio>
+<audio id="bgm-audio" loop preload="none"></audio>
 <audio id="sfx-move" preload="auto"></audio>
 
 <!-- 로비 화면 -->
 <section id="screen-lobby" class="screen">
   <div class="panel">
     <p id="auth-status" class="status-text">서버에 연결하는 중...</p>
-    <label>내 이름</label>
-    <input type="text" id="input-name" placeholder="닉네임 입력">
+    <label for="input-name">내 이름</label>
+    <input type="text" id="input-name" placeholder="닉네임 입력" maxlength="12">
+    <p class="muted">선공·후공은 두 명이 모이면 무작위로 정해집니다.</p>
 
     <div class="divider"></div>
 
-    <h3>방 만들기 (선 플레이어)</h3>
-    <label>시작 칩 개수</label>
+    <h3>방 만들기</h3>
+    <label for="input-chips">시작 칩 개수 (5~200)</label>
     <input type="number" id="input-chips" value="30" min="5" max="200">
     <button id="btn-create-room" disabled>방 만들기</button>
 
     <div class="divider"></div>
 
-    <h3>방 입장하기 (후 플레이어)</h3>
-    <label>방 코드</label>
-    <input type="text" id="input-join-code" placeholder="예: AB12C" maxlength="5" style="text-transform:uppercase">
+    <h3>방 입장하기</h3>
+    <label for="input-join-code">방 코드</label>
+    <input type="text" id="input-join-code" placeholder="예: AB2CD" maxlength="5" autocomplete="off" style="text-transform:uppercase">
     <button id="btn-join-room" disabled>입장하기</button>
+    <p class="muted">게임 중에 나가졌다면 같은 코드로 다시 들어올 수 있습니다.</p>
   </div>
 </section>
 
@@ -47,18 +53,25 @@
     <div class="room-code" id="room-code-display">-----</div>
     <button id="btn-copy-code">코드 복사</button>
     <p class="muted">상대가 입장하면 자동으로 배치 단계로 넘어갑니다...</p>
+    <button id="btn-cancel-room" class="secondary-link">방 없애고 나가기</button>
   </div>
 </section>
 
 <!-- 배치 화면 -->
 <section id="screen-placement" class="screen" style="display:none">
   <div class="panel center">
+    <p id="placement-role" class="role-line"></p>
+    <div class="timer-box">⏱ <span id="placement-timer">5:00</span></div>
     <p id="placement-status" class="status-text"></p>
-    <div id="placement-palette" class="palette"></div>
     <div class="board-frame">
       <div id="placement-board" class="board"></div>
     </div>
-    <button id="btn-confirm-placement" disabled>배치 확정</button>
+    <div id="placement-palette" class="palette"></div>
+    <div class="button-row">
+      <button id="btn-random-placement" class="sub">남은 말 무작위 배치</button>
+      <button id="btn-confirm-placement" disabled>배치 확정</button>
+    </div>
+    <button class="secondary-link btn-resign">기권하기</button>
   </div>
 </section>
 
@@ -66,17 +79,21 @@
 <section id="screen-battle" class="screen" style="display:none">
   <div class="battle-layout">
     <div class="side-info">
-      <div class="chip-box">상대 칩: <span id="chip-opp">-</span></div>
+      <div class="player-row theirs-row"><span id="name-opp">상대</span><b>칩 <span id="chip-opp">-</span></b></div>
+      <div class="player-row mine-row"><span id="name-mine">나</span><b>칩 <span id="chip-mine">-</span></b></div>
       <div id="turn-indicator" class="turn-indicator"></div>
       <div class="timer-box">⏱ <span id="timer-display">3:00</span></div>
-      <div class="chip-box">내 칩: <span id="chip-mine">-</span></div>
+      <div id="goal-warning" class="goal-warning" style="display:none"></div>
 
       <div id="duel-box" class="duel-box" style="display:none">
         <h3 id="duel-title">결투!</h3>
-        <p>팟: <span id="duel-pot">0</span>칩</p>
-        <p>내 베팅: <span id="duel-my-contrib">0</span> / 상대 베팅: <span id="duel-opp-contrib">0</span></p>
+        <div id="duel-versus" class="duel-versus"></div>
+        <p>걸린 칩 <b><span id="duel-pot">0</span></b> (나 <span id="duel-my-contrib">0</span> / 상대 <span id="duel-opp-contrib">0</span>)</p>
         <div id="duel-actions"></div>
       </div>
+
+      <div id="last-event" class="last-event" style="display:none"></div>
+      <button class="secondary-link btn-resign">기권하기</button>
     </div>
     <div class="board-frame">
       <div id="battle-board" class="board battle"></div>
@@ -89,10 +106,55 @@
   <div class="panel center">
     <h2 id="result-title"></h2>
     <p id="result-reason"></p>
+    <p id="result-chips" class="muted"></p>
+    <div id="result-event" class="last-event"></div>
     <button id="btn-rematch">다시하기 (재대결)</button>
+    <p id="rematch-status" class="muted"></p>
     <button id="btn-back-lobby" class="secondary-link">방 나가기</button>
   </div>
+  <div class="board-frame">
+    <div id="result-board" class="board"></div>
+  </div>
 </section>
+
+<!-- 룰 설명 -->
+<dialog id="rules-dialog">
+  <h2>게임 룰</h2>
+  <h3>말</h3>
+  <ul>
+    <li>A, 2~10, J, Q, K, ★ 한 개씩 모두 14개입니다.</li>
+    <li>검은 말은 짝수(2, 4, 6, 8, 10, Q), 흰 말은 홀수(A, 3, 5, 7, 9, J, K)입니다.</li>
+    <li>상대 말은 색과 ★만 보이고 숫자는 보이지 않습니다.</li>
+  </ul>
+  <h3>진행</h3>
+  <ul>
+    <li>내 진영 두 줄에 말 14개를 배치합니다. 제한시간은 5분이고, 넘기면 남은 말은 무작위로 배치됩니다.</li>
+    <li>선공부터 번갈아 말 하나를 상하좌우·대각선으로 한 칸 움직입니다.</li>
+    <li>한 턴, 그리고 결투 중 한 번의 결정마다 3분입니다. 넘기면 패배합니다.</li>
+  </ul>
+  <h3>결투</h3>
+  <ul>
+    <li>상대 말이 있는 칸으로 들어가면 결투입니다. 양쪽이 기본 1칩씩 겁니다.</li>
+    <li>공격한 쪽이 먼저 1칩 이상 더 걸고, 상대는 콜·레이즈·폴드 중에 고릅니다. 레이즈는 계속 이어질 수 있습니다.</li>
+    <li>콜: 큰 숫자가 이깁니다. A가 가장 낮고 K가 가장 높습니다. 단, <b>A는 Q와 K를 이기고, 2는 K를 이깁니다.</b></li>
+    <li>이긴 말은 숫자가 계속 공개되고, 진 말은 숫자를 공개하지 않고 제거됩니다.</li>
+    <li>같은 숫자면 두 말 모두 제거되고 칩은 돌려받습니다.</li>
+    <li>폴드: 폴드한 쪽 말이 제거되고 건 칩을 잃습니다. 이긴 말은 공개되지 않습니다.</li>
+    <li>2가 상대의 폴드로 이기면 상대 칩 10개를 더 가져옵니다.</li>
+    <li>★은 어느 쪽이 공격하든 배팅 없이 두 말이 함께 제거됩니다.</li>
+  </ul>
+  <h3>승리 조건</h3>
+  <ul>
+    <li>상대의 칩을 모두 땄을 때</li>
+    <li>상대의 말을 모두 제거했을 때</li>
+    <li>내 말이 상대 진영 맨 끝줄에 도착한 뒤 상대의 한 턴을 버텼을 때</li>
+    <li>양쪽 말이 동시에 모두 사라지면 칩이 많은 쪽이 이기고, 칩도 같으면 무승부입니다.</li>
+  </ul>
+  <button id="btn-close-rules">닫기</button>
+</dialog>
+
+<div id="busy" class="busy" style="display:none">처리 중...</div>
+<div id="toast" class="toast" role="status"></div>
 
 <!-- Firebase SDK (compat 버전 - 별도 빌드 도구 없이 GitHub Pages에서 바로 사용 가능) -->
 <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js"></script>
@@ -100,8 +162,8 @@
 <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-database-compat.js"></script>
 <script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-functions-compat.js"></script>
 
-<script src="firebase-config.js"></script>
-<script src="rules.js"></script>
-<script src="app.js"></script>
+<script src="firebase-config.js?v=3"></script>
+<script src="rules.js?v=3"></script>
+<script src="app.js?v=3"></script>
 </body>
 </html>

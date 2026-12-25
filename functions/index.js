@@ -1,712 +1,624 @@
 // ===================== 플레잉배팅장기 - Cloud Functions =====================
-// 이 파일이 하는 일: "아직 공개되지 않은 장기말의 실제 값"을 클라이언트에 절대
-// 내려보내지 않고, 서버(Admin SDK)만 읽을 수 있는 rooms/$roomId/private/$uid/board
-// 경로에 보관합니다. 이동/결투 관련 모든 판정은 여기서만 이루어지고, 그 결과(공개된
-// 말, 칩 변화, 턴 진행 등)만 공개 데이터(rooms/$roomId)에 반영됩니다.
+// 게임의 모든 판정은 이 파일에서만 이루어집니다. 클라이언트(브라우저)는 DB에 직접
+// 쓸 수 없고(database.rules.json), 아래 함수들을 호출해서만 게임을 진행합니다.
 //
-// 클라이언트는 database.rules.json 규칙에 의해 rooms/$roomId 자체에는 쓰기가
-// 전혀 불가능하고(.write:false), 오직 아래 함수들을 호출해서만 게임을 진행할 수
-// 있습니다. 이렇게 하면 콘솔(F12)로 RTDB에 직접 쓰기를 시도해도 반영되지 않습니다.
+// [데이터 구조]
+//  rooms/$roomId                 공개 상태. board의 각 말은 { owner, id, color, revealed, piece? }
+//  privateBoards/$roomId/$uid    본인만 읽을 수 있는 비밀 정보 { match, placement, pieces }
+//                                pieces 는 { 말번호(id): 실제 값 } 형태입니다.
+//
+// 비밀 값은 "위치"가 아니라 "말번호(id)"에 붙어 있습니다. 그래서 말이 움직여도 비밀
+// 정보는 고칠 필요가 없고, 모든 진행이 방 하나의 트랜잭션 안에서 한 번에 끝납니다.
+// (예전에는 공개판과 비밀판을 따로 고쳐서, 빠르게 두 번 누르면 말이 고장 났습니다.)
 
-const functions = require("firebase-functions");
+const crypto = require("crypto");
+const functions = require("firebase-functions/v1");
 const admin = require("firebase-admin");
 admin.initializeApp();
 const db = admin.database();
 
-const { homeCells, resolveDuel, isValidPlacement, pieceColor } = require("./rules.js");
+const { PIECE_ORDER, homeCells, goalRow, inBounds, resolveDuel, isValidPlacement, pieceColor } = require("./rules.js");
 
-// Realtime Database 리전과 가까운 리전을 사용합니다 (지연시간 최소화).
-const REGION = "asia-southeast1";
+const HttpsError = functions.https.HttpsError;
+const REGION = "asia-southeast1"; // Realtime Database와 같은 리전
 
-const TURN_LIMIT_MS = 3 * 60 * 1000; // 3분
-const FOLD_BONUS_CHECK_RANK = "2";
-const FOLD_BONUS_AMOUNT = 10;
+// ---- 숫자만 바꾸면 되는 설정 (app.js 맨 위의 값과 똑같이 맞춰주세요) ----
+const TURN_LIMIT_MS = 3 * 60 * 1000;      // 한 턴(또는 결투 결정) 제한시간: 3분
+const PLACEMENT_LIMIT_MS = 5 * 60 * 1000; // 배치 제한시간: 5분 (넘기면 남은 말은 무작위 배치)
+const GRACE_MS = 2000;                    // 통신 지연을 봐주는 시간
+const PLACEMENT_GRACE_MS = 8000;
+const FOLD_BONUS_RANK = "2";              // 2가 폴드로 이기면
+const FOLD_BONUS_AMOUNT = 10;             // 상대 칩 10개를 추가로 가져옵니다
 
-function boardKey(r, c) {
-  return r + "_" + c;
-}
+const other = (side) => (side === "first" ? "second" : "first");
+const sideName = (side) => (side === "first" ? "선공" : "후공");
+const boardKey = (r, c) => r + "_" + c;
+const fail = (code, message) => new HttpsError(code, message);
 
-function requireAuth(context) {
-  if (!context.auth) {
-    throw new functions.https.HttpsError("unauthenticated", "로그인이 필요합니다. 잠시 후 다시 시도해주세요.");
+function shuffled(list) {
+  const a = list.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(i + 1);
+    [a[i], a[j]] = [a[j], a[i]];
   }
-  return context.auth.uid;
+  return a;
 }
 
-async function getRoom(roomId) {
-  if (!roomId) throw new functions.https.HttpsError("invalid-argument", "방 코드가 없습니다.");
-  const snap = await db.ref("rooms/" + roomId).get();
-  if (!snap.exists()) throw new functions.https.HttpsError("not-found", "존재하지 않는 방입니다.");
-  return snap.val();
+// ===================== 공통 도구 =====================
+
+// 함수 하나를 등록합니다. { warm: true } 로 부르면 아무 일도 하지 않고 서버만 깨웁니다.
+// (첫 호출이 몇 초씩 걸리는 현상을 줄이려고, 화면에서 미리 한 번씩 불러 둡니다.)
+function callable(handler) {
+  return functions.region(REGION).https.onCall(async (data, context) => {
+    if (!context.auth) throw fail("unauthenticated", "로그인이 필요합니다. 새로고침 후 다시 시도해주세요.");
+    data = data || {};
+    if (data.warm) {
+      await db.ref("warm").get();
+      return { warm: true };
+    }
+    return handler(context.auth.uid, data);
+  });
 }
 
-function identityOfUid(room, uid) {
-  if (room.players && room.players.host && room.players.host.uid === uid) return "host";
-  if (room.players && room.players.guest && room.players.guest.uid === uid) return "guest";
+function parseRoomId(value) {
+  const id = String(value || "").trim().toUpperCase();
+  if (!/^[A-Z0-9]{5}$/.test(id)) throw fail("invalid-argument", "방 코드는 영문과 숫자 5자리입니다.");
+  return id;
+}
+
+function identityOf(r, uid) {
+  if (r.players && r.players.host && r.players.host.uid === uid) return "host";
+  if (r.players && r.players.guest && r.players.guest.uid === uid) return "guest";
   return null;
 }
 
-function roleOfUid(room, uid) {
-  const identity = identityOfUid(room, uid);
-  if (!identity || !room.roles) return null;
-  return room.roles.first === identity ? "first" : "second";
+function roleOf(r, uid) {
+  const identity = identityOf(r, uid);
+  if (!identity) throw fail("permission-denied", "이 방의 참가자가 아닙니다.");
+  if (!r.roles) throw fail("failed-precondition", "아직 상대가 입장하지 않았습니다.");
+  return r.roles.first === identity ? "first" : "second";
 }
 
-function requireParticipant(room, uid) {
-  const identity = identityOfUid(room, uid);
-  if (!identity) {
-    throw new functions.https.HttpsError("permission-denied", "이 방의 참가자가 아닙니다.");
+function uidOfRole(r, role) {
+  return r.players[r.roles[role]].uid;
+}
+
+async function readRoom(roomId) {
+  const snap = await db.ref("rooms/" + roomId).get();
+  if (!snap.exists()) throw fail("not-found", "존재하지 않는 방입니다.");
+  return snap.val();
+}
+
+// 방 상태를 바꾸는 유일한 통로. change(r)가 HttpsError를 던지면 아무것도 바뀌지 않습니다.
+async function mutate(roomId, change) {
+  let failure = null;
+  let output = null;
+  const result = await db.ref("rooms/" + roomId).transaction((r) => {
+    failure = null;
+    output = null;
+    if (r === null) return null; // 아직 서버 값을 못 받았거나 방이 없음
+    try {
+      output = change(r) || {};
+      r.seq = (r.seq || 0) + 1;
+      output.seq = r.seq;
+      return r;
+    } catch (e) {
+      failure = e;
+      return undefined; // 취소
+    }
+  });
+  if (failure) {
+    if (failure instanceof HttpsError) throw failure;
+    console.error(failure);
+    throw fail("internal", "서버 오류가 발생했습니다. 다시 시도해주세요.");
   }
-  return identity;
+  if (!result.committed || !output) throw fail("not-found", "존재하지 않는 방입니다.");
+  return Object.assign({ ok: true }, output);
 }
 
-function genRoomCode() {
-  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  let s = "";
-  for (let i = 0; i < 5; i++) s += chars[Math.floor(Math.random() * chars.length)];
-  return s;
+// 화면이 보고 있던 상태와 서버 상태가 다르면(연속 클릭, 늦게 도착한 요청) 거절합니다.
+function requireFresh(r, seq) {
+  if (seq !== undefined && seq !== null && seq !== (r.seq || 0)) {
+    throw fail("aborted", "그 사이 상황이 바뀌었습니다. 화면을 확인하고 다시 선택해주세요.");
+  }
 }
 
 function addLog(r, msg) {
   r.log = r.log || {};
-  const k = Object.keys(r.log).length;
-  r.log[k] = { t: Date.now(), msg };
+  r.log[Object.keys(r.log).length] = { t: Date.now(), msg };
 }
 
-// ===================== 순수 게임 로직 (공개 데이터만 다룸) =====================
+// ===================== 승패 판정 =====================
 
-function applyGoalArrival(r, owner, row, col) {
-  const targetRow = owner === "first" ? 0 : 8;
-  if (row === targetRow) {
-    r.goalPending = { owner, r: row, c: col, turnSet: r.turnNumber };
-  }
-}
-
-function clearGoalIfPieceGone(r, row, col) {
-  if (r.goalPending && r.goalPending.r === row && r.goalPending.c === col) {
-    r.goalPending = null;
-  }
-}
-
-function checkGoalSurvival(r, finishedSide) {
-  const gp = r.goalPending;
-  if (!gp) return;
-  if (gp.owner === finishedSide) return;
-  if (gp.turnSet >= r.turnNumber) return;
-  const cell = r.board[boardKey(gp.r, gp.c)];
-  if (cell && cell.owner === gp.owner) {
-    r.winner = gp.owner;
-    r.winReason = "goal";
-    r.status = "finished";
-    addLog(r, `${gp.owner === "first" ? "선" : "후"} 플레이어의 말이 상대 진영 끝에서 1턴을 버텨 승리했습니다!`);
-  } else {
-    r.goalPending = null;
-  }
-}
-
-function checkEliminationWin(r) {
-  if (r.winner) return;
-  const counts = { first: 0, second: 0 };
-  for (const k in r.board) counts[r.board[k].owner]++;
-  if (counts.first === 0) { r.winner = "second"; r.winReason = "elimination"; }
-  else if (counts.second === 0) { r.winner = "first"; r.winReason = "elimination"; }
-
-  if (r.chips.first <= 0) { r.winner = "second"; r.winReason = "chips"; }
-  else if (r.chips.second <= 0) { r.winner = "first"; r.winReason = "chips"; }
-
-  // 승자가 결정된 순간 방을 "종료" 상태로 잠급니다. status가 계속 "battle"로
-  // 남아있으면, 게임이 끝난 뒤에도 movePiece 등을 계속 호출해 말을 움직일 수
-  // 있는 구멍이 생기기 때문입니다(콘솔에서 직접 함수 호출 시).
-  if (r.winner) r.status = "finished";
-}
-
-function switchTurn(r) {
-  r.turnNumber = (r.turnNumber || 0) + 1;
-  const finishedSide = r.turn;
-  const nextSide = finishedSide === "first" ? "second" : "first";
-  checkGoalSurvival(r, finishedSide);
-  r.turn = nextSide;
-  r.turnStartedAt = Date.now();
-  checkEliminationWin(r);
-}
-
-// 폴드로 결투가 끝날 때 - 승자의 말(winnerPiece)은 이미 서버에서 조회된 값입니다.
-function finishDuelServerFold(r, d, winnerSide, loserSide, winnerPiece) {
-  const posKey = boardKey(d.pos.r, d.pos.c);
-  const fromKey = boardKey(d.from.r, d.from.c);
-  const pot = (d.contrib[d.attacker] || 0) + (d.contrib[d.defender] || 0);
-
-  // 승자의 말이 "이번 결투 이전에 이미" 공개된 상태였는지 확인합니다.
-  // (예: 예전에 다른 결투에서 콜로 밝혀진 말이 이번엔 폴드로 또 이긴 경우)
-  const winnerPosKeyBefore = winnerSide === d.attacker ? fromKey : posKey;
-  const alreadyRevealed = !!(r.board[winnerPosKeyBefore] && r.board[winnerPosKeyBefore].revealed);
-
-  r.chips[winnerSide] += pot;
-  delete r.board[fromKey];
-  if (alreadyRevealed) {
-    // 이미 공개됐던 말은 폴드로 이겼다고 다시 숨겨지지 않습니다. 계속 공개 유지.
-    r.board[posKey] = { owner: winnerSide, revealed: true, piece: winnerPiece };
-  } else {
-    // 폴드는 "포기"일 뿐, 카드를 뒤집어 확인하는 절차(콜/쇼다운)가 없으므로
-    // 처음 공개되는 말이라면 숫자를 공개하지 않습니다. 흑/백/★ 색깔만 유지한 채 가립니다.
-    r.board[posKey] = { owner: winnerSide, revealed: false, color: pieceColor(winnerPiece) };
-  }
-  if (winnerSide === d.attacker) {
-    applyGoalArrival(r, d.attacker, d.pos.r, d.pos.c);
-  }
-  addLog(r, alreadyRevealed
-    ? `상대가 폴드했습니다 - ${winnerPiece} 승리! 칩 ${pot}개 획득.`
-    : `상대가 폴드했습니다! 칩 ${pot}개 획득 (말은 공개되지 않습니다).`);
-  checkEliminationWin(r);
-
-  if (winnerPiece === FOLD_BONUS_CHECK_RANK) {
-    const bonus = Math.min(FOLD_BONUS_AMOUNT, r.chips[loserSide]);
-    r.chips[loserSide] -= bonus;
-    r.chips[winnerSide] += bonus;
-    addLog(r, `2의 폴드 승리 보너스! 상대 칩 ${bonus}개를 추가로 획득했습니다.`);
-  }
-
+function finish(r, winner, reason) {
+  r.winner = winner; // "first" | "second" | "draw"
+  r.winReason = reason;
+  r.status = "finished";
   r.duel = null;
-  switchTurn(r);
+  addLog(r, winner === "draw" ? `무승부 (${reason})` : `${sideName(winner)} 승리 (${reason})`);
 }
 
-// ===================== 방 생성 / 입장 =====================
+// finishedSide가 한 턴을 마친 직후의 판정.
+// 순서: 칩 0개 -> 말 전멸 -> 끝줄 생존
+function judge(r, finishedSide) {
+  if (r.chips.first <= 0) return finish(r, "second", "chips");
+  if (r.chips.second <= 0) return finish(r, "first", "chips");
 
-exports.createRoom = functions.region(REGION).https.onCall(async (data, context) => {
-  const uid = requireAuth(context);
+  const count = { first: 0, second: 0 };
+  for (const k in r.board) count[r.board[k].owner]++;
+  if (count.first === 0 && count.second === 0) {
+    // 양쪽 전멸: 칩이 많은 쪽이 승리, 칩도 같으면 무승부
+    const d = r.chips.first - r.chips.second;
+    return finish(r, d > 0 ? "first" : d < 0 ? "second" : "draw", "wipeout");
+  }
+  if (count.first === 0) return finish(r, "second", "elimination");
+  if (count.second === 0) return finish(r, "first", "elimination");
+
+  // 끝줄 생존: 상대가 끝줄에 올려둔 말이 내 턴이 끝날 때까지 살아 있으면 상대 승리.
+  // 선공/후공 기록을 따로 두어서, 둘 다 끝줄에 도착해도 먼저 도착한 쪽이 이깁니다.
+  const rival = other(finishedSide);
+  const goal = r.goalPending && r.goalPending[rival];
+  if (goal) {
+    const cell = r.board[boardKey(goal.r, goal.c)];
+    if (cell && cell.id === goal.id) return finish(r, rival, "goal");
+    r.goalPending[rival] = null;
+  }
+}
+
+function endTurn(r) {
+  const finishedSide = r.turn;
+  r.duel = null;
+  judge(r, finishedSide);
+  if (r.winner) return;
+  r.turn = other(finishedSide);
+  r.turnNumber = (r.turnNumber || 0) + 1;
+  r.turnStartedAt = Date.now();
+}
+
+function markArrival(r, side, row, col, id) {
+  if (row !== goalRow(side)) return;
+  r.goalPending = r.goalPending || {};
+  r.goalPending[side] = { r: row, c: col, id };
+}
+
+function activeSide(r) {
+  return r.duel ? r.duel.turnToAct : r.turn;
+}
+
+// 제한시간이 지났으면 기권패 처리하고 true
+function expire(r) {
+  if (r.status !== "battle") return false;
+  const startedAt = r.duel ? r.duel.actStartedAt : r.turnStartedAt;
+  if (!startedAt || Date.now() - startedAt <= TURN_LIMIT_MS + GRACE_MS) return false;
+  finish(r, other(activeSide(r)), "timeout");
+  return true;
+}
+
+// ===================== 방 생성 / 입장 / 나가기 =====================
+
+exports.createRoom = callable(async (uid, data) => {
   let chips = parseInt(data.chips, 10);
   if (!Number.isFinite(chips)) chips = 30;
   chips = Math.max(5, Math.min(200, chips));
-  const name = ((data.name || "").toString().trim() || "방장").slice(0, 20);
+  const name = String(data.name || "").trim().slice(0, 12) || "방장";
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
-  let code = null;
-  for (let attempt = 0; attempt < 8 && !code; attempt++) {
-    const candidate = genRoomCode();
-    const ref = db.ref("rooms/" + candidate);
-    const result = await ref.transaction((r) => {
-      if (r !== null) return; // 이미 존재하는 코드 - 재시도
+  for (let attempt = 0; attempt < 8; attempt++) {
+    let code = "";
+    for (let i = 0; i < 5; i++) code += chars[crypto.randomInt(chars.length)];
+    const result = await db.ref("rooms/" + code).transaction((r) => {
+      if (r !== null) return undefined; // 이미 있는 코드 - 다시 뽑기
       return {
-        createdAt: admin.database.ServerValue.TIMESTAMP,
+        createdAt: Date.now(),
+        seq: 1,
         chipsStart: chips,
         status: "waiting",
-        players: { host: { name, uid, connected: true } },
-        roles: null,
+        players: { host: { name, uid } },
         matchNumber: 1,
         chips: { first: chips, second: chips },
-        placementDone: { first: false, second: false },
-        board: {},
-        turn: "first",
-        turnNumber: 0,
-        turnStartedAt: null,
-        duel: null,
-        goalPending: null,
-        winner: null,
-        winReason: null,
         log: { 0: { t: Date.now(), msg: `${name}님이 방을 만들었습니다. (시작 칩 ${chips}개)` } }
       };
     });
-    if (result.committed) code = candidate;
+    if (result.committed) return { ok: true, roomId: code };
   }
-  if (!code) {
-    throw new functions.https.HttpsError("resource-exhausted", "방 코드 생성에 실패했습니다. 다시 시도해주세요.");
-  }
-  return { roomId: code };
+  throw fail("resource-exhausted", "방 코드 생성에 실패했습니다. 다시 시도해주세요.");
 });
 
-exports.joinRoom = functions.region(REGION).https.onCall(async (data, context) => {
-  const uid = requireAuth(context);
-  const code = (data.code || "").toString().trim().toUpperCase();
-  const name = ((data.name || "").toString().trim() || "참가자").slice(0, 20);
-  if (!code) throw new functions.https.HttpsError("invalid-argument", "방 코드를 입력하세요.");
+exports.joinRoom = callable(async (uid, data) => {
+  const roomId = parseRoomId(data.code);
+  const name = String(data.name || "").trim().slice(0, 12) || "참가자";
+  const hostIsFirst = crypto.randomInt(2) === 0;
 
-  const ref = db.ref("rooms/" + code);
-  const result = await ref.transaction((r) => {
-    if (r === null) return r; // 방 없음
-    if (r.players && r.players.guest) {
-      if (r.players.guest.uid === uid) return r; // 본인 재입장 허용
-      return; // abort - 이미 꽉참
+  return mutate(roomId, (r) => {
+    const identity = identityOf(r, uid);
+    if (identity) { // 방장/손님 모두 언제든 다시 들어올 수 있습니다
+      if (r.left) r.left[identity] = null;
+      return { rejoined: true };
     }
-    if (!r.players || !r.players.host) return;
-    if (r.players.host.uid === uid) return; // 자기 방엔 게스트로 입장 불가
-
-    r.players.guest = { name, uid, connected: true };
-    if (r.status === "waiting") {
-      r.status = "placement";
-      const hostIsFirst = Math.random() < 0.5;
-      r.roles = hostIsFirst ? { first: "host", second: "guest" } : { first: "guest", second: "host" };
-      const firstName = hostIsFirst ? r.players.host.name : name;
-      const secondName = hostIsFirst ? name : r.players.host.name;
-      addLog(r, `${name}님이 입장했습니다. (무작위 결정) 선공: ${firstName} / 후공: ${secondName}`);
-    }
-    return r;
+    if (r.players.guest) throw fail("failed-precondition", "이미 두 명이 모두 들어온 방입니다.");
+    r.players.guest = { name, uid };
+    r.roles = hostIsFirst ? { first: "host", second: "guest" } : { first: "guest", second: "host" };
+    startPlacement(r);
+    addLog(r, `${name}님이 입장했습니다. 선공: ${r.players[r.roles.first].name} / 후공: ${r.players[r.roles.second].name}`);
   });
+});
 
-  if (!result.committed || result.snapshot.val() === null) {
-    throw new functions.https.HttpsError("failed-precondition", "존재하지 않거나 이미 가득 찬 방입니다.");
+exports.leaveRoom = callable(async (uid, data) => {
+  const roomId = parseRoomId(data.roomId);
+  const room = await readRoom(roomId);
+  if (!identityOf(room, uid)) throw fail("permission-denied", "이 방의 참가자가 아닙니다.");
+
+  if (room.status === "waiting") { // 아무도 안 들어온 방은 지웁니다
+    const result = await db.ref("rooms/" + roomId).transaction((r) => {
+      if (r === null) return null;
+      return r.status === "waiting" ? null : undefined;
+    });
+    if (result.committed) return { ok: true };
   }
-  return { ok: true };
+  return mutate(roomId, (r) => {
+    const identity = identityOf(r, uid);
+    if (r.status === "finished") {
+      r.left = r.left || {};
+      r.left[identity] = true;
+      r.rematch = null;
+      return;
+    }
+    finish(r, other(roleOf(r, uid)), "resign"); // 진행 중에 나가면 기권패
+  });
 });
 
 // ===================== 배치 =====================
 
-exports.submitPlacement = functions.region(REGION).https.onCall(async (data, context) => {
-  const uid = requireAuth(context);
-  const roomId = (data.roomId || "").toString();
-  const rawPlacement = data.placement || {}; // { "r,c": piece }
+function startPlacement(r) {
+  r.status = "placement";
+  r.placementStartedAt = Date.now();
+  r.placementDone = { first: false, second: false };
+  r.chips = { first: r.chipsStart, second: r.chipsStart };
+  r.board = null;
+  r.turn = "first";
+  r.turnNumber = 0;
+  r.turnStartedAt = null;
+  r.duel = null;
+  r.goalPending = null;
+  r.lastMove = null;
+  r.lastEvent = null;
+  r.winner = null;
+  r.winReason = null;
+  r.rematch = null;
+}
 
-  const room = await getRoom(roomId);
-  requireParticipant(room, uid);
-  const role = roleOfUid(room, uid);
-  if (!role) throw new functions.https.HttpsError("failed-precondition", "아직 상대가 입장하지 않았습니다.");
-  if (room.status !== "placement") throw new functions.https.HttpsError("failed-precondition", "지금은 배치 단계가 아닙니다.");
-  if (room.placementDone && room.placementDone[role]) {
-    throw new functions.https.HttpsError("failed-precondition", "이미 배치를 완료했습니다.");
-  }
-  if (!isValidPlacement(rawPlacement)) {
-    throw new functions.https.HttpsError("invalid-argument", "배치가 올바르지 않습니다. (14칸에 서로 다른 14종류 말이 모두 있어야 합니다)");
-  }
-  const allowedKeys = new Set(homeCells(role).map(({ r, c }) => r + "," + c));
-  for (const key in rawPlacement) {
-    if (!allowedKeys.has(key)) {
-      throw new functions.https.HttpsError("invalid-argument", "자신의 진영 칸에만 배치할 수 있습니다.");
-    }
-  }
+function randomPlacement(role) {
+  const placement = {};
+  const pieces = shuffled(PIECE_ORDER);
+  homeCells(role).forEach(({ r, c }, i) => { placement[r + "," + c] = pieces[i]; });
+  return placement;
+}
 
-  // "r,c" 키를 게임 전체에서 쓰는 "r_c" 형식으로 변환해서 비공개 경로에 저장
-  const myUid = uid;
-  const privateBoard = {};
-  for (const key in rawPlacement) {
-    const [rr, cc] = key.split(",").map(Number);
-    privateBoard[boardKey(rr, cc)] = rawPlacement[key];
-  }
-  await db.ref(`privateBoards/${roomId}/${myUid}/board`).set(privateBoard);
-  await db.ref(`rooms/${roomId}/placementDone/${role}`).set(true);
+// 배치를 비밀 경로에 저장합니다. 한 판에 한 번만 저장되고, 이미 있으면 그대로 둡니다.
+async function savePlacement(roomId, uid, role, match, placement) {
+  // 말번호는 무작위로 섞어서 붙입니다 (번호를 보고 말의 값을 짐작할 수 없도록).
+  const ids = shuffled(PIECE_ORDER.map((_, i) => role[0] + (i + 1)));
+  const secret = { match, placement: {}, pieces: {}, cells: {} };
+  Object.keys(placement).forEach((key, i) => {
+    const cell = key.replace(",", "_");
+    secret.placement[cell] = placement[key];
+    secret.cells[cell] = ids[i];
+    secret.pieces[ids[i]] = placement[key];
+  });
+  await db.ref(`privateBoards/${roomId}/${uid}`).transaction((old) => {
+    if (old && old.match === match) return undefined;
+    return secret;
+  });
+}
 
-  // 양쪽 다 완료됐는지 확인하고, 완료됐다면 "마스킹된"(값이 없는) 공개 보드로 병합
-  const oppRole = role === "first" ? "second" : "first";
-  const oppIdentity = room.roles[oppRole];
-  const oppUid = room.players[oppIdentity].uid;
+async function readSecrets(roomId, room) {
+  const sides = ["first", "second"];
+  const snaps = await Promise.all(sides.map((s) => db.ref(`privateBoards/${roomId}/${uidOfRole(room, s)}`).get()));
+  const secrets = {};
+  sides.forEach((s, i) => {
+    const v = snaps[i].val();
+    secrets[s] = v && v.match === room.matchNumber ? v : null;
+  });
+  return secrets;
+}
 
-  const [myBoardSnap, oppBoardSnap] = await Promise.all([
-    db.ref(`privateBoards/${roomId}/${myUid}/board`).get(),
-    db.ref(`privateBoards/${roomId}/${oppUid}/board`).get()
-  ]);
-  const myPrivateBoard = myBoardSnap.val();
-  const oppPrivateBoard = oppBoardSnap.exists() ? oppBoardSnap.val() : null;
+// 배치 완료 표시를 하고, 양쪽 다 끝났으면 전투를 시작합니다.
+async function completePlacement(roomId, room, role) {
+  const match = room.matchNumber;
+  const sameStage = (r) => r.status === "placement" && r.matchNumber === match;
+  let res = await mutate(roomId, (r) => {
+    if (sameStage(r)) r.placementDone[role] = true;
+  });
+  const secrets = await readSecrets(roomId, room);
+  if (!secrets.first || !secrets.second) return res;
 
-  await db.ref("rooms/" + roomId).transaction((r) => {
-    if (!r) return r;
-    if (r.status !== "placement") return r;
-    if (!r.placementDone || !r.placementDone.first || !r.placementDone.second) return r;
-
-    const boardsByRole = {};
-    boardsByRole[role] = myPrivateBoard;
-    boardsByRole[oppRole] = oppPrivateBoard;
-    if (!boardsByRole.first || !boardsByRole.second) return r; // 아직 데이터 준비 중 - 다음 기회에 재시도
-
-    const board = {};
-    for (const rl of ["first", "second"]) {
-      const b = boardsByRole[rl];
-      for (const key in b) {
-        // 정확한 숫자는 숨기되, 흑/백/★ 색깔은 원래 규칙상 항상 보여야 하는
-        // 정보이므로 공개 데이터에 같이 기록합니다 (심리전용 정보).
-        board[key] = { owner: rl, revealed: false, color: pieceColor(b[key]) };
+  res = await mutate(roomId, (r) => {
+    if (!sameStage(r)) return;
+    r.board = {};
+    for (const side of ["first", "second"]) {
+      const s = secrets[side];
+      for (const cell in s.cells) {
+        const id = s.cells[cell];
+        r.board[cell] = { owner: side, id, color: pieceColor(s.pieces[id]), revealed: false };
       }
     }
-    r.board = board;
+    r.placementDone = { first: true, second: true };
     r.status = "battle";
     r.turn = "first";
     r.turnNumber = 1;
     r.turnStartedAt = Date.now();
-    addLog(r, "양측 배치가 완료되었습니다. 선 플레이어부터 시작합니다.");
-    return r;
+    addLog(r, "양쪽 배치가 끝났습니다. 선공부터 시작합니다.");
   });
+  return res;
+}
 
-  return { ok: true };
+exports.submitPlacement = callable(async (uid, data) => {
+  const roomId = parseRoomId(data.roomId);
+  const placement = data.placement || {};
+  const room = await readRoom(roomId);
+  const role = roleOf(room, uid);
+  if (room.status !== "placement") throw fail("failed-precondition", "지금은 배치 단계가 아닙니다.");
+  const allowed = new Set(homeCells(role).map(({ r, c }) => r + "," + c));
+  if (!isValidPlacement(placement) || !Object.keys(placement).every((k) => allowed.has(k))) {
+    throw fail("invalid-argument", "내 진영 14칸에 서로 다른 말 14개를 모두 배치해주세요.");
+  }
+  await savePlacement(roomId, uid, role, room.matchNumber, placement);
+  return completePlacement(roomId, room, role);
 });
 
 // ===================== 이동 / 결투 시작 =====================
 
-exports.movePiece = functions.region(REGION).https.onCall(async (data, context) => {
-  const uid = requireAuth(context);
-  const roomId = (data.roomId || "").toString();
-  const from = data.from;
-  const to = data.to;
-  if (!from || !to || typeof from.r !== "number" || typeof to.r !== "number") {
-    throw new functions.https.HttpsError("invalid-argument", "이동 정보가 올바르지 않습니다.");
+exports.movePiece = callable(async (uid, data) => {
+  const roomId = parseRoomId(data.roomId);
+  const from = data.from || {};
+  const to = data.to || {};
+  if (![from.r, from.c, to.r, to.c].every(Number.isInteger) || !inBounds(from.r, from.c) || !inBounds(to.r, to.c)) {
+    throw fail("invalid-argument", "판 안의 칸으로만 이동할 수 있습니다.");
+  }
+  if (Math.max(Math.abs(from.r - to.r), Math.abs(from.c - to.c)) !== 1) {
+    throw fail("invalid-argument", "인접한 칸으로만 이동할 수 있습니다.");
   }
 
-  const room = await getRoom(roomId);
-  requireParticipant(room, uid);
-  const role = roleOfUid(room, uid);
-  if (!role) throw new functions.https.HttpsError("failed-precondition", "역할이 아직 정해지지 않았습니다.");
-  if (room.status !== "battle") throw new functions.https.HttpsError("failed-precondition", "전투 단계가 아닙니다.");
-  if (room.duel) throw new functions.https.HttpsError("failed-precondition", "결투 중에는 이동할 수 없습니다.");
-  if (room.turn !== role) throw new functions.https.HttpsError("failed-precondition", "내 차례가 아닙니다.");
-  if (Math.abs(from.r - to.r) > 1 || Math.abs(from.c - to.c) > 1) {
-    throw new functions.https.HttpsError("invalid-argument", "인접한 칸으로만 이동할 수 있습니다.");
-  }
+  return mutate(roomId, (r) => {
+    const role = roleOf(r, uid);
+    if (r.status !== "battle") throw fail("failed-precondition", "전투 단계가 아닙니다.");
+    if (expire(r)) return { result: "timeout" };
+    if (r.duel) throw fail("failed-precondition", "결투 중에는 이동할 수 없습니다.");
+    if (r.turn !== role) throw fail("failed-precondition", "내 차례가 아닙니다.");
+    requireFresh(r, data.seq);
 
-  const fromKey = boardKey(from.r, from.c);
-  const toKey = boardKey(to.r, to.c);
-  const moving = room.board[fromKey];
-  if (!moving || moving.owner !== role) {
-    throw new functions.https.HttpsError("failed-precondition", "이동할 말이 없습니다.");
-  }
-  const target = room.board[toKey];
-  if (target && target.owner === role) {
-    throw new functions.https.HttpsError("invalid-argument", "아군 칸으로는 이동할 수 없습니다.");
-  }
+    const fromKey = boardKey(from.r, from.c);
+    const toKey = boardKey(to.r, to.c);
+    const mover = r.board[fromKey];
+    const target = r.board[toKey];
+    if (!mover || mover.owner !== role) throw fail("failed-precondition", "이동할 말이 없습니다.");
+    if (target && target.owner === role) throw fail("invalid-argument", "내 말이 있는 칸으로는 이동할 수 없습니다.");
+    r.lastMove = { by: role, from: { r: from.r, c: from.c }, to: { r: to.r, c: to.c } };
 
-  // ---- 빈 칸으로 이동: 비밀 정보가 필요 없으므로 바로 처리 ----
-  if (!target) {
-    await db.ref("rooms/" + roomId).transaction((r) => {
-      if (!r || r.status !== "battle" || r.duel) return r;
-      if (r.turn !== role) return r;
-      const mv = r.board[fromKey];
-      if (!mv || mv.owner !== role) return r;
-      if (r.board[toKey]) return r; // 그 사이 상황이 바뀜
+    if (!target) { // 빈 칸으로 이동
       delete r.board[fromKey];
-      r.board[toKey] = mv; // revealed 여부 그대로 유지 (이동만으로는 공개되지 않음)
-      applyGoalArrival(r, role, to.r, to.c);
-      switchTurn(r);
-      return r;
-    });
+      r.board[toKey] = mover;
+      markArrival(r, role, to.r, to.c, mover.id);
+      endTurn(r);
+      return { result: "moved" };
+    }
 
-    await db.ref(`privateBoards/${roomId}/${uid}/board`).transaction((priv) => {
-      if (!priv) return priv;
-      const piece = priv[fromKey];
-      if (piece === undefined) return priv;
-      delete priv[fromKey];
-      priv[toKey] = piece;
-      return priv;
-    });
-
-    return { ok: true, result: "moved" };
-  }
-
-  // ---- 상대 말과 조우: ★ 여부 확인을 위해 서버에서만 실제 값을 조회 ----
-  const defenderRole = target.owner;
-  const defenderIdentity = room.roles[defenderRole];
-  const defenderUid = room.players[defenderIdentity].uid;
-
-  const [attackerPieceSnap, defenderPieceSnap] = await Promise.all([
-    db.ref(`privateBoards/${roomId}/${uid}/board/${fromKey}`).get(),
-    db.ref(`privateBoards/${roomId}/${defenderUid}/board/${toKey}`).get()
-  ]);
-  const attackerPiece = attackerPieceSnap.val();
-  const defenderPiece = defenderPieceSnap.val();
-  if (!attackerPiece || !defenderPiece) {
-    throw new functions.https.HttpsError("internal", "말 정보를 확인할 수 없습니다.");
-  }
-
-  if (attackerPiece === "star" || defenderPiece === "star") {
-    // ---- 자폭: 결투 없이 둘 다 제거 ----
-    await db.ref("rooms/" + roomId).transaction((r) => {
-      if (!r || r.status !== "battle" || r.duel) return r;
-      if (r.turn !== role) return r;
-      const mv = r.board[fromKey];
-      const tg = r.board[toKey];
-      if (!mv || mv.owner !== role || !tg || tg.owner !== defenderRole) return r;
+    if (mover.color === "star" || target.color === "star") { // ★ 자폭: 배팅 없이 둘 다 제거
       delete r.board[fromKey];
       delete r.board[toKey];
-      addLog(r, "★ 조커가 상대 말과 함께 자폭했습니다!");
-      clearGoalIfPieceGone(r, to.r, to.c);
-      switchTurn(r);
-      return r;
-    });
-    await db.ref().update({
-      [`privateBoards/${roomId}/${uid}/board/${fromKey}`]: null,
-      [`privateBoards/${roomId}/${defenderUid}/board/${toKey}`]: null
-    });
-    return { ok: true, result: "selfdestruct" };
-  }
+      r.lastEvent = { n: (r.seq || 0) + 1, type: "star", by: role };
+      addLog(r, "★ 자폭! 두 말이 함께 제거되었습니다.");
+      endTurn(r);
+      return { result: "star" };
+    }
 
-  // ---- 결투 시작: 말 값은 어디에도 기록하지 않고, 배팅 금액만 공개 상태에 기록 ----
-  await db.ref("rooms/" + roomId).transaction((r) => {
-    if (!r || r.status !== "battle" || r.duel) return r;
-    if (r.turn !== role) return r;
-    const mv = r.board[fromKey];
-    const tg = r.board[toKey];
-    if (!mv || mv.owner !== role || !tg || tg.owner !== defenderRole) return r;
-    if ((r.chips[role] || 0) < 1 || (r.chips[defenderRole] || 0) < 1) return r; // 기본 배팅 칩 부족
-
+    // 결투 시작: 양쪽이 기본 1칩씩 겁니다
+    const defender = other(role);
     r.chips[role] -= 1;
-    r.chips[defenderRole] -= 1;
+    r.chips[defender] -= 1;
     r.duel = {
       pos: { r: to.r, c: to.c },
       from: { r: from.r, c: from.c },
       attacker: role,
-      defender: defenderRole,
-      contrib: { [role]: 1, [defenderRole]: 1 },
+      defender,
+      contrib: { [role]: 1, [defender]: 1 },
       turnToAct: role,
-      stage: "opening",
-      lastActionDeadline: Date.now()
+      stage: "opening", // opening(공격자 첫 배팅) -> responding(콜/레이즈/폴드)
+      actStartedAt: Date.now()
     };
-    addLog(r, `결투 발생! (${role === "first" ? "선" : "후"} vs ${defenderRole === "first" ? "선" : "후"})`);
-    return r;
+    addLog(r, `결투 시작! (${sideName(role)}이 공격)`);
+    return { result: "duel" };
   });
-
-  return { ok: true, result: "duelStarted" };
 });
 
-// ===================== 결투 배팅 (금액만 다룸 - 비밀 정보 없음) =====================
+// ===================== 결투 배팅 =====================
 
-exports.duelBet = functions.region(REGION).https.onCall(async (data, context) => {
-  const uid = requireAuth(context);
-  const roomId = (data.roomId || "").toString();
-  const amount = parseInt(data.amount, 10);
-  const room = await getRoom(roomId);
-  requireParticipant(room, uid);
-  const role = roleOfUid(room, uid);
+function requireDuelTurn(r, uid, stage, seq) {
+  const role = roleOf(r, uid);
+  if (r.status !== "battle" || !r.duel) throw fail("failed-precondition", "진행 중인 결투가 없습니다.");
+  if (r.duel.turnToAct !== role) throw fail("failed-precondition", "상대가 결정할 차례입니다.");
+  if (r.duel.stage !== stage) throw fail("failed-precondition", stage === "opening" ? "이미 첫 배팅을 했습니다." : "먼저 첫 배팅을 해야 합니다.");
+  requireFresh(r, seq);
+  return role;
+}
 
-  await db.ref("rooms/" + roomId).transaction((r) => {
-    if (!r || !r.duel) return r;
-    const d = r.duel;
-    if (d.turnToAct !== role || d.stage !== "opening" || role !== d.attacker) return r;
-    const oppRole = role === "first" ? "second" : "first";
-    const max = Math.max(1, r.chips[oppRole]);
-    let amt = Number.isFinite(amount) ? amount : 1;
-    amt = Math.max(1, Math.min(amt, max));
-    if (r.chips[role] < amt) amt = r.chips[role];
-    r.chips[role] -= amt;
-    d.contrib[role] = (d.contrib[role] || 0) + amt;
-    d.stage = "responding";
-    d.turnToAct = oppRole;
-    d.lastActionDeadline = Date.now();
-    return r;
-  });
-  return { ok: true };
-});
+function passAction(r, side) {
+  r.duel.stage = "responding";
+  r.duel.turnToAct = side;
+  r.duel.actStartedAt = Date.now();
+}
 
-exports.duelRaise = functions.region(REGION).https.onCall(async (data, context) => {
-  const uid = requireAuth(context);
-  const roomId = (data.roomId || "").toString();
-  const amount = parseInt(data.amount, 10);
-  const room = await getRoom(roomId);
-  requireParticipant(room, uid);
-  const role = roleOfUid(room, uid);
-
-  await db.ref("rooms/" + roomId).transaction((r) => {
-    if (!r || !r.duel) return r;
-    const d = r.duel;
-    if (d.turnToAct !== role) return r;
-    const oppRole = role === "first" ? "second" : "first";
-    const diff = Math.max(0, (d.contrib[oppRole] || 0) - (d.contrib[role] || 0));
-    // 레이즈로 "추가로" 거는 금액(diff 위에 더 얹는 부분)은 내가 낼 수 있는 만큼이면서
-    // 동시에 상대가 콜(올인 포함)로 받아줄 수 있는 만큼(=상대의 남은 칩)을 넘을 수 없습니다.
-    // (최초 배팅과 동일한 규칙 - 상대가 감당 못 할 금액은 애초에 걸 수 없습니다.)
-    const myChipsAfterCall = Math.max(0, r.chips[role] - diff);
-    const maxExtra = Math.max(1, Math.min(myChipsAfterCall, r.chips[oppRole]));
-    let amt = Number.isFinite(amount) ? amount : 1;
-    amt = Math.max(1, Math.min(amt, maxExtra));
-    const totalPay = Math.min(diff + amt, r.chips[role]);
-    r.chips[role] -= totalPay;
-    d.contrib[role] = (d.contrib[role] || 0) + totalPay;
-    d.stage = "responding";
-    d.turnToAct = oppRole;
-    d.lastActionDeadline = Date.now();
-    return r;
-  });
-  return { ok: true };
-});
-
-// ===================== 폴드 (승자의 말을 서버에서 조회해서 공개) =====================
-
-exports.duelFold = functions.region(REGION).https.onCall(async (data, context) => {
-  const uid = requireAuth(context);
-  const roomId = (data.roomId || "").toString();
-  const room = await getRoom(roomId);
-  requireParticipant(room, uid);
-  const role = roleOfUid(room, uid);
-  if (!room.duel || room.duel.turnToAct !== role) {
-    throw new functions.https.HttpsError("failed-precondition", "지금은 폴드할 수 없습니다.");
-  }
-  const d = room.duel;
-  const winnerSide = role === d.attacker ? d.defender : d.attacker;
-  const loserSide = role;
-
-  const fromKey = boardKey(d.from.r, d.from.c);
-  const toKey = boardKey(d.pos.r, d.pos.c);
-  const attackerIdentity = room.roles[d.attacker];
-  const attackerUid = room.players[attackerIdentity].uid;
-  const defenderIdentity = room.roles[d.defender];
-  const defenderUid = room.players[defenderIdentity].uid;
-
-  const winnerUid = winnerSide === d.attacker ? attackerUid : defenderUid;
-  const winnerPosKey = winnerSide === d.attacker ? fromKey : toKey;
-  const winnerPieceSnap = await db.ref(`privateBoards/${roomId}/${winnerUid}/board/${winnerPosKey}`).get();
-  const winnerPiece = winnerPieceSnap.val();
-  if (!winnerPiece) throw new functions.https.HttpsError("internal", "말 정보를 확인할 수 없습니다.");
-
-  await db.ref("rooms/" + roomId).transaction((r) => {
-    if (!r || !r.duel) return r;
-    const dd = r.duel;
-    if (dd.turnToAct !== role) return r;
-    finishDuelServerFold(r, dd, winnerSide, loserSide, winnerPiece);
-    return r;
-  });
-
-  if (winnerSide === d.attacker) {
-    await db.ref().update({
-      [`privateBoards/${roomId}/${attackerUid}/board/${fromKey}`]: null,
-      [`privateBoards/${roomId}/${attackerUid}/board/${toKey}`]: winnerPiece,
-      [`privateBoards/${roomId}/${defenderUid}/board/${toKey}`]: null
-    });
-  } else {
-    await db.ref(`privateBoards/${roomId}/${attackerUid}/board/${fromKey}`).remove();
-  }
-
-  return { ok: true };
-});
-
-// ===================== 콜 (양쪽 말을 서버에서 조회해서 승패 계산) =====================
-
-exports.duelCall = functions.region(REGION).https.onCall(async (data, context) => {
-  const uid = requireAuth(context);
-  const roomId = (data.roomId || "").toString();
-  const room = await getRoom(roomId);
-  requireParticipant(room, uid);
-  const role = roleOfUid(room, uid);
-  if (!room.duel || room.duel.turnToAct !== role) {
-    throw new functions.https.HttpsError("failed-precondition", "지금은 콜할 수 없습니다.");
-  }
-  const d = room.duel;
-  const fromKey = boardKey(d.from.r, d.from.c);
-  const toKey = boardKey(d.pos.r, d.pos.c);
-  const attackerIdentity = room.roles[d.attacker];
-  const attackerUid = room.players[attackerIdentity].uid;
-  const defenderIdentity = room.roles[d.defender];
-  const defenderUid = room.players[defenderIdentity].uid;
-
-  const [attackerSnap, defenderSnap] = await Promise.all([
-    db.ref(`privateBoards/${roomId}/${attackerUid}/board/${fromKey}`).get(),
-    db.ref(`privateBoards/${roomId}/${defenderUid}/board/${toKey}`).get()
-  ]);
-  const attackerPiece = attackerSnap.val();
-  const defenderPiece = defenderSnap.val();
-  if (!attackerPiece || !defenderPiece) {
-    throw new functions.https.HttpsError("internal", "말 정보를 확인할 수 없습니다.");
-  }
-  const outcome = resolveDuel(attackerPiece, defenderPiece); // 'a' | 'b' | 'draw'
-
-  await db.ref("rooms/" + roomId).transaction((r) => {
-    if (!r || !r.duel) return r;
-    const dd = r.duel;
-    if (dd.turnToAct !== role) return r;
-
-    const oppRoleLocal = role === d.attacker ? d.defender : d.attacker;
-    const gap = (dd.contrib[oppRoleLocal] || 0) - (dd.contrib[role] || 0);
-    const pay = Math.min(Math.max(gap, 0), r.chips[role]);
-    r.chips[role] -= pay;
-    dd.contrib[role] = (dd.contrib[role] || 0) + pay;
-
-    const pot = (dd.contrib[d.attacker] || 0) + (dd.contrib[d.defender] || 0);
-    const posKey2 = boardKey(dd.pos.r, dd.pos.c);
-    const fromKey2 = boardKey(dd.from.r, dd.from.c);
-
-    if (outcome === "draw") {
-      delete r.board[fromKey2];
-      delete r.board[posKey2];
-      r.chips[d.attacker] += dd.contrib[d.attacker] || 0;
-      r.chips[d.defender] += dd.contrib[d.defender] || 0;
-      addLog(r, "결투 무승부! 두 말 모두 제거, 칩은 반환됩니다.");
-      clearGoalIfPieceGone(r, dd.pos.r, dd.pos.c);
-    } else {
-      const winnerSide = outcome === "a" ? d.attacker : d.defender;
-      const winnerPiece = outcome === "a" ? attackerPiece : defenderPiece;
-      r.chips[winnerSide] += pot;
-      delete r.board[fromKey2];
-      r.board[posKey2] = { owner: winnerSide, revealed: true, piece: winnerPiece };
-      if (winnerSide === d.attacker) applyGoalArrival(r, d.attacker, dd.pos.r, dd.pos.c);
-      addLog(r, `${winnerPiece} 승리! 칩 ${pot}개 획득.`);
-      checkEliminationWin(r);
+// 공격자의 첫 배팅: 1 ~ (내 칩과 상대 칩 중 적은 쪽).
+// 어느 한쪽의 남은 칩이 0개면 더 걸 수 없으므로 0칩으로 진행합니다.
+exports.duelBet = callable(async (uid, data) => {
+  const roomId = parseRoomId(data.roomId);
+  const amount = Number(data.amount);
+  return mutate(roomId, (r) => {
+    if (expire(r)) return { result: "timeout" };
+    const role = requireDuelTurn(r, uid, "opening", data.seq);
+    const rival = other(role);
+    const max = Math.min(r.chips[role], r.chips[rival]);
+    const min = Math.min(1, max);
+    if (!Number.isInteger(amount) || amount < min || amount > max) {
+      throw fail("invalid-argument", max === 0 ? "더 걸 수 있는 칩이 없습니다." : `배팅은 ${min}~${max}칩까지 할 수 있습니다.`);
     }
-
-    r.duel = null;
-    switchTurn(r);
-    return r;
+    r.chips[role] -= amount;
+    r.duel.contrib[role] += amount;
+    passAction(r, rival);
   });
+});
 
-  if (outcome === "draw") {
-    await db.ref().update({
-      [`privateBoards/${roomId}/${attackerUid}/board/${fromKey}`]: null,
-      [`privateBoards/${roomId}/${defenderUid}/board/${toKey}`]: null
-    });
-  } else if (outcome === "a") {
-    await db.ref().update({
-      [`privateBoards/${roomId}/${attackerUid}/board/${fromKey}`]: null,
-      [`privateBoards/${roomId}/${attackerUid}/board/${toKey}`]: attackerPiece,
-      [`privateBoards/${roomId}/${defenderUid}/board/${toKey}`]: null
-    });
-  } else {
-    await db.ref(`privateBoards/${roomId}/${attackerUid}/board/${fromKey}`).remove();
+// 레이즈: 상대 배팅을 맞춘 뒤 1 ~ (내 남은 칩과 상대 남은 칩 중 적은 쪽)을 더 겁니다.
+exports.duelRaise = callable(async (uid, data) => {
+  const roomId = parseRoomId(data.roomId);
+  const amount = Number(data.amount);
+  return mutate(roomId, (r) => {
+    if (expire(r)) return { result: "timeout" };
+    const role = requireDuelTurn(r, uid, "responding", data.seq);
+    const rival = other(role);
+    const gap = r.duel.contrib[rival] - r.duel.contrib[role];
+    const max = Math.min(r.chips[role] - gap, r.chips[rival]);
+    if (max < 1) throw fail("failed-precondition", "더 레이즈할 수 있는 칩이 없습니다. 콜 또는 폴드를 선택해주세요.");
+    if (!Number.isInteger(amount) || amount < 1 || amount > max) {
+      throw fail("invalid-argument", `레이즈는 1~${max}칩까지 할 수 있습니다.`);
+    }
+    r.chips[role] -= gap + amount;
+    r.duel.contrib[role] += gap + amount;
+    passAction(r, rival);
+  });
+});
+
+// 이긴 쪽 말만 결투 칸에 남깁니다.
+function settle(r, winner, reveal) {
+  const d = r.duel;
+  const fromKey = boardKey(d.from.r, d.from.c);
+  const posKey = boardKey(d.pos.r, d.pos.c);
+  const survivor = r.board[winner === d.attacker ? fromKey : posKey];
+  delete r.board[fromKey];
+  r.board[posKey] = Object.assign({}, survivor, reveal ? { revealed: true, piece: reveal } : {});
+  r.chips[winner] += d.contrib.first + d.contrib.second;
+  if (winner === d.attacker) markArrival(r, winner, d.pos.r, d.pos.c, survivor.id);
+}
+
+// 폴드: 폴드한 쪽 말만 제거됩니다. 이긴 말의 숫자는 공개하지 않습니다.
+exports.duelFold = callable(async (uid, data) => {
+  const roomId = parseRoomId(data.roomId);
+  const room = await readRoom(roomId);
+  roleOf(room, uid);
+  const secrets = await readSecrets(roomId, room);
+
+  return mutate(roomId, (r) => {
+    if (expire(r)) return { result: "timeout" };
+    const loser = requireDuelTurn(r, uid, "responding", data.seq);
+    const winner = other(loser);
+    const d = r.duel;
+    const cell = winner === d.attacker ? d.from : d.pos;
+    const piece = secretPiece(secrets, r, cell);
+    const amount = d.contrib[loser];
+    settle(r, winner, null);
+
+    let bonus = 0;
+    if (piece === FOLD_BONUS_RANK) {
+      bonus = Math.min(FOLD_BONUS_AMOUNT, r.chips[loser]);
+      r.chips[loser] -= bonus;
+      r.chips[winner] += bonus;
+    }
+    r.lastEvent = { n: (r.seq || 0) + 1, type: "fold", winner, amount, bonus };
+    addLog(r, `${sideName(loser)} 폴드. ${sideName(winner)}이 칩 ${amount}개 획득${bonus ? ` + 2의 보너스 ${bonus}개` : ""}`);
+    endTurn(r);
+  });
+});
+
+// 콜: 배팅을 맞추고 서버가 두 말을 비교합니다. 이긴 말만 공개되고, 진 말의 숫자는 비공개입니다.
+exports.duelCall = callable(async (uid, data) => {
+  const roomId = parseRoomId(data.roomId);
+  const room = await readRoom(roomId);
+  roleOf(room, uid);
+  const secrets = await readSecrets(roomId, room);
+
+  return mutate(roomId, (r) => {
+    if (expire(r)) return { result: "timeout" };
+    const role = requireDuelTurn(r, uid, "responding", data.seq);
+    const rival = other(role);
+    const d = r.duel;
+    const n = (r.seq || 0) + 1;
+    const pay = Math.min(d.contrib[rival] - d.contrib[role], r.chips[role]);
+    r.chips[role] -= pay;
+    d.contrib[role] += pay;
+
+    const attackerPiece = secretPiece(secrets, r, d.from);
+    const defenderPiece = secretPiece(secrets, r, d.pos);
+    const outcome = resolveDuel(attackerPiece, defenderPiece); // 'a' | 'b' | 'draw'
+
+    if (outcome === "draw") { // 같은 숫자: 둘 다 제거, 칩 반환
+      delete r.board[boardKey(d.from.r, d.from.c)];
+      delete r.board[boardKey(d.pos.r, d.pos.c)];
+      r.chips.first += d.contrib.first;
+      r.chips.second += d.contrib.second;
+      r.lastEvent = { n, type: "draw" };
+      addLog(r, "결투 무승부! 두 말 모두 제거되고 칩은 돌려받습니다.");
+    } else {
+      const winner = outcome === "a" ? d.attacker : d.defender;
+      const piece = outcome === "a" ? attackerPiece : defenderPiece;
+      const amount = d.contrib[other(winner)];
+      settle(r, winner, piece);
+      r.lastEvent = { n, type: "call", winner, piece, amount };
+      addLog(r, `${sideName(winner)}의 ${piece} 승리! 칩 ${amount}개 획득`);
+    }
+    endTurn(r);
+  });
+});
+
+function secretPiece(secrets, r, cell) {
+  const occ = r.board[boardKey(cell.r, cell.c)];
+  const secret = occ && secrets[occ.owner];
+  const piece = secret && secret.match === r.matchNumber ? secret.pieces[occ.id] : null;
+  if (!piece) throw fail("internal", "말 정보를 확인하지 못했습니다. 다시 시도해주세요.");
+  return piece;
+}
+
+// ===================== 제한시간 초과 =====================
+
+exports.claimForfeit = callable(async (uid, data) => {
+  const roomId = parseRoomId(data.roomId);
+  const room = await readRoom(roomId);
+  roleOf(room, uid);
+
+  if (room.status === "placement") { // 배치 시간 초과: 아직 확정 안 한 쪽을 무작위로 배치
+    if (Date.now() - room.placementStartedAt <= PLACEMENT_LIMIT_MS + PLACEMENT_GRACE_MS) return { ok: true };
+    let res = { ok: true };
+    for (const side of ["first", "second"]) {
+      await savePlacement(roomId, uidOfRole(room, side), side, room.matchNumber, randomPlacement(side));
+      res = await completePlacement(roomId, room, side);
+    }
+    return res;
   }
-
-  return { ok: true };
+  if (room.status !== "battle") return { ok: true };
+  const startedAt = room.duel ? room.duel.actStartedAt : room.turnStartedAt;
+  if (Date.now() - startedAt <= TURN_LIMIT_MS + GRACE_MS) return { ok: true };
+  return mutate(roomId, (r) => { expire(r); });
 });
 
-// ===================== 제한시간 초과 기권패 =====================
+// ===================== 재대결 (두 명 모두 동의해야 시작) =====================
 
-exports.claimForfeit = functions.region(REGION).https.onCall(async (data, context) => {
-  const uid = requireAuth(context);
-  const roomId = (data.roomId || "").toString();
-  const room = await getRoom(roomId);
-  requireParticipant(room, uid);
+exports.rematch = callable(async (uid, data) => {
+  const roomId = parseRoomId(data.roomId);
+  return mutate(roomId, (r) => {
+    const identity = identityOf(r, uid);
+    if (!identity) throw fail("permission-denied", "이 방의 참가자가 아닙니다.");
+    if (r.status !== "finished") throw fail("failed-precondition", "아직 게임이 끝나지 않았습니다.");
+    const rival = identity === "host" ? "guest" : "host";
+    if (r.left && r.left[rival]) throw fail("failed-precondition", "상대가 방을 나갔습니다.");
+    r.rematch = r.rematch || {};
+    r.rematch[identity] = true;
+    if (!r.rematch[rival]) return { result: "waiting" };
 
-  await db.ref("rooms/" + roomId).transaction((r) => {
-    if (!r || r.winner || r.status !== "battle") return r;
-    const deadlineBase = r.duel ? r.duel.lastActionDeadline : r.turnStartedAt;
-    if (!deadlineBase || Date.now() - deadlineBase <= TURN_LIMIT_MS) return r;
-    const timedOutSide = r.duel ? r.duel.turnToAct : r.turn;
-    const winnerSide = timedOutSide === "first" ? "second" : "first";
-    r.winner = winnerSide;
-    r.winReason = "timeout";
-    r.status = "finished";
-    addLog(r, `${timedOutSide === "first" ? "선" : "후"} 플레이어가 제한시간(3분)을 초과하여 기권패 처리되었습니다.`);
-    return r;
-  });
-  return { ok: true };
-});
-
-// ===================== 재대결 =====================
-
-exports.rematch = functions.region(REGION).https.onCall(async (data, context) => {
-  const uid = requireAuth(context);
-  const roomId = (data.roomId || "").toString();
-  const room = await getRoom(roomId);
-  requireParticipant(room, uid);
-
-  await db.ref("rooms/" + roomId).transaction((r) => {
-    if (!r || !r.winner || !r.roles) return r;
-    const winnerRole = r.winner;
-    const winnerIdentity = r.roles[winnerRole];
-    const loserIdentity = winnerIdentity === "host" ? "guest" : "host";
-    r.roles = { first: loserIdentity, second: winnerIdentity };
-    r.chips = { first: r.chipsStart, second: r.chipsStart };
-    r.placementDone = { first: false, second: false };
-    r.board = {};
-    r.turn = "first";
-    r.turnNumber = 0;
-    r.turnStartedAt = null;
-    r.duel = null;
-    r.goalPending = null;
-    r.winner = null;
-    r.winReason = null;
-    r.status = "placement";
+    // 이긴 사람이 다음 판 후공, 진 사람이 선공. 무승부였다면 선공/후공을 서로 바꿉니다.
+    const nextSecond = r.winner === "draw" ? r.roles.first : r.roles[r.winner];
+    r.roles = { first: nextSecond === "host" ? "guest" : "host", second: nextSecond };
     r.matchNumber = (r.matchNumber || 1) + 1;
-    const winnerName = (r.players && r.players[winnerIdentity] && r.players[winnerIdentity].name) || (winnerRole === "first" ? "선공" : "후공");
-    const loserName = (r.players && r.players[loserIdentity] && r.players[loserIdentity].name) || "상대";
-    addLog(r, `${r.matchNumber}판 시작! (지난 판 승자 ${winnerName}님이 후공, ${loserName}님이 선공입니다)`);
-    return r;
+    startPlacement(r);
+    addLog(r, `${r.matchNumber}판 시작! 선공: ${r.players[r.roles.first].name} / 후공: ${r.players[r.roles.second].name}`);
+    return { result: "started" };
   });
-
-  const hostUid = room.players && room.players.host && room.players.host.uid;
-  const guestUid = room.players && room.players.guest && room.players.guest.uid;
-  await Promise.all([
-    hostUid ? db.ref(`privateBoards/${roomId}/${hostUid}/board`).remove() : Promise.resolve(),
-    guestUid ? db.ref(`privateBoards/${roomId}/${guestUid}/board`).remove() : Promise.resolve()
-  ]);
-
-  return { ok: true };
 });
