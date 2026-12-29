@@ -212,7 +212,8 @@ button.secondary-link:hover { background: transparent; color: #555; }
 #rules-dialog::backdrop { background: rgba(0,0,0,0.6); }
 #rules-dialog h2 { margin: 0; }
 #rules-dialog h3 { margin: 14px 0 4px; color: #8a5a1c; }
-#rules-dialog ul { margin: 0; padding-left: 20px; }
+#rules-dialog ul, #rules-dialog ol { margin: 0; padding-left: 22px; }
+#rules-dialog p { margin: 6px 0 0; }
 
 /* 처리 중 표시 / 알림 */
 .busy {
